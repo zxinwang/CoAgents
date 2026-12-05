@@ -2,196 +2,226 @@
 
 # CoAgents
 
-**Multi-Agent Double-Blind Research Debate Skill for AI Coding Agents**
-
-*Cross-family isolated contexts · Strict double-blind peer review · Anti-sycophancy cost conservation · Verified 3-track consulting reports (Markdown + Offline HTML + Word)*
+**One prompt to launch a double-blind, cross-model debate — delivered as a visual Markdown, offline HTML & Word research report**
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0F4C5C.svg" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/Python-3.9%2B-335C67.svg" alt="Python 3.9+">
-  <img src="https://img.shields.io/badge/Skill-Multi--Agent%20Debate-E09F3E.svg" alt="Multi-Agent Skill">
-  <img src="https://img.shields.io/badge/Mode-Any%20Judge%20%7C%20Pure%20Judge-1B7A57.svg" alt="Any Judge">
+  <img src="https://img.shields.io/badge/Agent%20Skill-Codex%20%7C%20Antigravity%20%7C%20Claude%20Code-E09F3E.svg" alt="Agent Skill">
+  <img src="https://img.shields.io/badge/Output-Markdown%20%7C%20HTML%20%7C%20Word-1B7A57.svg" alt="Output">
 </p>
 
 <p>
   <strong>English</strong> | <a href="README_zh.md">简体中文</a>
 </p>
 
-<img src="assets/workflow.png" alt="CoAgents Six-Stage Double-Blind Debate Architecture" width="100%">
-
 </div>
 
 ---
 
-## Why Double-Blind, Anti-Sycophancy Debate?
+Most multi-agent discussions share the same flaw: **models flatter each other, accept every suggestion blindly, and stitch together bloated "do-everything" answers**.  
+**CoAgents** is a drop-in Agent Skill that flips that dynamic. Send one tough research or architecture question, and it orchestrates **multiple distinct model families** in isolated contexts to write independent proposals, tear into each other via **double-blind peer review**, revise under **strict cost conservation**, verify primary sources online, and deliver a ready-to-share **Markdown + single-file offline HTML + styled Word (`.docx`)** report.
 
-Asking a single model to evaluate a hard technical or research question often leads to **blind spots, sycophancy, and hidden engineering costs**. Asking one model to "roleplay 3 experts in one chat" merely creates a single-origin echo chamber.
+### What the Output Actually Looks Like
 
-| Dimension | Single Model / Same-Chat Roleplay | **CoAgents (Double-Blind Cross-Family)** |
-|---|---|---|
-| **Cognitive Independence** | Shared context & same model priors | **True isolated contexts** across distinct model families (`codex` / `codebuddy` / `agy` / L3 handoff) |
-| **Critique Signal-to-Noise** | Polite surface suggestions or verbose nitpicks | **Strict double-blind review** (`job_xxx` random routing), capped at **3–5 high-SNR critiques** (hard cap 6) |
-| **Anti-Sycophancy Discipline** | Patches every critique into a bloated "do-everything" frankenstein | **Mandatory cost conservation**: adding modules/experiments requires explicit **`Cut or Weakened:`** tradeoffs; defensible refusal earns credit |
-| **Evidence Integrity** | Unverified citations & blended assumptions | Tool-verified receipts **`[已核实:ID]`** strictly separated from **`[待实证]`** (unverified) and **`[设定值]`** (assumptions) |
-| **Deliverables** | Plain chat text | **3-track publication output**: Markdown + zero-CDN offline HTML (Base64 charts & collapsible archive) + consulting-grade Word (`.docx`) |
+<p align="center">
+  <img src="assets/preview-cover.png" alt="CoAgents Report Cover and One-Page Executive Summary" width="96%">
+  <br>
+  <em>▲ Auto-generated offline HTML report: executive banner, debate telemetry, verified citation badges, sticky TOC, and one-page key takeaways</em>
+</p>
+
+<p align="center">
+  <img src="assets/preview-critique.png" alt="CoAgents Final-Round Blind Critique Log with Highlighted Flaws" width="96%">
+  <br>
+  <em>▲ Signature "Final-Round Critique Log": deep-red highlights pinpoint exact flaws hit by peer models, with rationale and revision verification</em>
+</p>
 
 ---
 
-## Six-Stage Closed-Loop Workflow & Channels
+## Walkthrough: A Real Run from One Sentence to Final Report
 
-```mermaid
-flowchart LR
-    S0["Stage 0: Pre-flight<br/>probe_env + neutral brief.md"] --> S1["Stage 1: Isolated Drafts<br/>Cross-family independent proposals"]
-    S1 --> S2["Stage 2: Blind Review<br/>Random job_xxx · 3–5 critiques"]
-    S2 --> S3["Stage 3: Cost-Conserving Revision<br/>Anti-sycophancy · explicit cuts"]
-    S3 --> S4{"Stage 4: Round Gate<br/>Loop / Lock / Experiment"}
-    S4 -- "Next Round" --> S2
-    S4 -- "Verdict" --> S5["Stage 5: Verified Delivery<br/>Receipts + 300 DPI Charts + MD/HTML/DOCX"]
+Here is an actual desensitized run ([`examples/03-frontend-vs-ai-agent/`](examples/03-frontend-vs-ai-agent/)) showing what happens step by step — zero manual plumbing required.
+
+### Step 1 · Send One Sentence
+
+In any Skill-enabled AI Agent (Codex, Antigravity, Claude Code, etc.), just ask:
+
+```text
+用 CoAgents 辩论：大模型时代，传统前端开发工程师 3 年内会不会被 AI 编程 Agent 大规模替代？
+```
+*(Or in English: `Debate with CoAgents: Will AI coding agents massively replace traditional frontend engineers within 3 years?`)*
+
+---
+
+### Step 2 · Auto-Detect Local Models & Reply `Go` (`开跑`)
+
+CoAgents silently probes your installed external CLIs (`codex` / `codebuddy` / `agy`), drafts a shared neutral `brief.md`, and presents a compact launch card so you can tweak the lineup or launch immediately:
+
+```text
+Detected ready external models:
+- codex     : gpt-6.2-sol
+- codebuddy : deepseek-v4.1-flash, hy4flash
+
+Proposed 3-seat Pure Judge roster (max 1 round, 0 host subagents competing):
+
+  seat-1 | codex     | gpt-6.2-sol
+  seat-2 | codebuddy | hy4flash
+  seat-3 | codebuddy | deepseek-v4.1-flash
+
+[View neutral brief.md]
+
+Reply "开跑" / "Go" to start immediately, or tell me in plain language to swap models, change rounds, or add constraints.
 ```
 
-| Channel | Execution Mode | Best For |
-|---|---|---|
-| **L2 (Recommended)** | Read-only headless CLI adapters (`codex`, `codebuddy`, `agy`) with pinned model slugs | Automated cross-family heterogeneous debates & **Pure Judge** mode (0 host subagents competing) |
-| **L3 (File Handoff)** | Auto-generates complete isolated prompt files; save external reply & say "continue" | Bringing any web/desktop model (Claude, Gemini, DeepSeek, etc.) into the blind debate |
-| **L1 (Host Fallback)** | Host-native isolated Subagents | Zero-setup out-of-the-box trials when no external CLI is installed (automatically warns on same-origin priors) |
+> No external CLIs installed yet? Only when fewer than 2 cross-family CLIs are available, CoAgents appends a compact 2-line hint letting you reply `Go` to run in host mode right away, or run `python scripts/probe_env.py --doctor` for one-line CLI install & login commands.
 
 ---
 
-## Core Capabilities
+### Step 3 · Three Models Tear Into Each Other Blindly (Real Clash Highlights)
 
-- **Any Judge & Pure Judge**: Whichever AI Agent receives your topic acts as Judge—handling neutral briefing, anonymization, format/leak validation, evidence verification, and final synthesis. Enable `--pure-judge` to guarantee **0 host subagents** enter the debate roster.
-- **Universal Neutral Brief & Template Isolation**: All seats receive the exact same byte-identical `brief.md`. Runtime packets inject only stage-specific debater templates—debaters **never** see `judge-verdict.md`.
-- **Anti-Sycophancy & Cost Conservation**: Every proposal locks a falsifiable core bet (`核心押注`) and explicit sacrificed tradeoffs (`主动放弃的代价`). During Stage 3 revision, any accepted addition must declare what is cut or weakened; reviewers & judges penalize sycophantic scope creep.
-- **Automated Visualization & 3-Track Delivery**: `render_charts.py` automatically compiles the cross-review attack matrix directly from `state.json` and `round_01` archives plus 2–3 consulting-grade charts. `export_report.py` generates Markdown, self-contained offline HTML (sticky TOC, Base64 charts, collapsible full transcripts), and styled Word (`.docx`) with automatic landscape wide tables and zero raw backtick leaks.
-- **Zero-Dependency Core + Graceful Degradation**: Core workflow (`probe_env.py`, `workspace.py`, `anonymize.py`, HTML export) uses **Python 3.9+ standard library only**. `python-docx` and `matplotlib` are optional enhancements (with automatic Windows Conda DLL discovery) that degrade gracefully when absent.
+Once you confirm, CoAgents runs the entire loop automatically and posts a single clean status line per stage:
+
+```text
+✅ Stage 1 done: 3/3 independent proposals saved & anonymized via random job routes
+✅ Stage 2 done: 6/6 blind peer reviews validated (28 high-SNR critiques: 9 fatal · 19 major)
+✅ Stage 3 done: 3/3 point-by-point responses & revisions verified (11 accept · 17 partial · all cost-conserving)
+✅ Stage 5 done: 6 primary sources verified, 4 HD charts rendered, MD / HTML / Word exported
+```
+
+What actually happened inside those **28 blind critiques**? Three real excerpts from this run:
+
+1. **Catching a fatal math bug — and pushing back**: `hy4flash` caught a fatal flaw in `deepseek-v4.1-flash`'s draft — writing a multiplicative headcount model in prose but subtracting linearly in the numbers, dropping cross-terms. `deepseek-v4.1-flash` accepted and rebuilt the multiplicative model, while **counter-punching that the reviewer's range silently assumed 100% industry adoption (`a=1`)**, introducing a delivery-weighted adoption share `a`.
+2. **Refusing to bluff, cutting unfalsifiable claims**: When both blind reviewers pressed `gpt-6.2-sol` on how a 9-month, 36-company study could adjudicate 2029 global employment, it didn't bolt on a fake macro metric to please them — it **voluntarily withdrew its 2029 global quantitative forecast** and sharpened the paper into a rock-solid 9-month randomized delayed-rollout experiment, earning the top methodology score.
+3. **Judge final audit + live primary evidence**: After unblinding, the Judge audited every revision line-by-line, **catching two flipped numerator/denominator signs newly introduced in `hy4flash`'s hurried rewrite**, corrected them in the final synthesis, and anchored **6 live-verified primary sources** (Stanford Digital Economy Lab ADP payroll study, METR 2025 RCT, Stack Overflow 2025 AI Survey, and U.S. BLS outlooks).
 
 ---
 
-## Showcase Gallery (3 Desensitized Cross-Domain Reports)
+### Step 4 · Receive Ready-to-Share 3-Track Reports
 
-All 3 showcase reports below are real outputs produced by CoAgents in **Pure Judge** mode (3 cross-family external models, 0 host subagents competing), desensitized and exported with our latest pipeline:
+At close, CoAgents bundles charts, parameterized tables, red-highlighted critique logs, and full raw transcripts into three deliverables:
 
-| # | Case & Domain | Debate Scale & Verified Evidence | Deliverables |
+<p align="center">
+  <img src="assets/preview-charts.png" alt="CoAgents Embedded Charts and Parameterized Comparison Table" width="96%">
+  <br>
+  <em>▲ Embedded high-res charts & transparent scenario tables: verified facts, illustrative scenarios, and unverified estimates are explicitly tagged</em>
+</p>
+
+- **`final.md`**: Clean Markdown for wikis, note apps, or further editing.
+- **`final.html`**: Single-file offline web report (Base64-inlined images, zero external CDNs) with a sticky TOC, one-click PDF print, and collapsible full transcripts of all final revisions, blind reviews, and responses at the bottom.
+- **`final.docx`**: Styled Word report with a Deep Sea Teal cover, colored semantic callout cards, auto-landscape wide tables, page numbers, and auto-generated appendices — ready to send straight to your team or advisor.
+
+#### 3 Complete Desensitized Showcase Reports
+
+| Domain | Topic | Debate Scale & Verified Sources | Deliverables |
 |---|---|---|---|
-| **01** | **Embodied AI / Robotics**<br>Will End-to-End VLA Replace Explicit SLAM in Mobile Manipulation Within 3 Years? | 3 models · 6 blind reviews · **60 critiques**<br>**12 verified arXiv papers** (RT-2, OpenVLA, π0, ORB-SLAM3, FAST-LIO2, LT-mapper, DynaMem, etc.) | [Markdown](examples/01-vla-vs-explicit-slam/report.md) · [Offline HTML](examples/01-vla-vs-explicit-slam/report.html) · [Word (.docx)](examples/01-vla-vs-explicit-slam/report.docx) |
-| **02** | **Autonomous Robotics / Strategy**<br>Where Will SLAM Break Out Commercially in the Next 3–5 Years? | 3 models · 6 blind reviews · **18 critiques**<br>**8 verified industry & academic receipts** (IFR, DHL×Locus, LT-mapper, DynaMem, 3DGS-SLAM, etc.) | [Markdown](examples/02-slam-next-breakout/report.md) · [Offline HTML](examples/02-slam-next-breakout/report.html) · [Word (.docx)](examples/02-slam-next-breakout/report.docx) |
-| **03** | **AI Coding / Labor Economics**<br>Will AI Coding Agents Massively Replace Traditional Frontend Engineers Within 3 Years? | 3 models · 6 blind reviews · **28 high-SNR critiques**<br>**6 verified primary studies** (Stanford ADP, METR 2025 RCT, Stack Overflow 2025, US BLS) | [Markdown](examples/03-frontend-vs-ai-agent/report.md) · [Offline HTML](examples/03-frontend-vs-ai-agent/report.html) · [Word (.docx)](examples/03-frontend-vs-ai-agent/report.docx) |
-
-### Visual Chart Previews
-
-#### Case 01 · Embodied AI: VLA vs. Explicit SLAM ([`examples/01-vla-vs-explicit-slam/`](examples/01-vla-vs-explicit-slam/))
-| 4-Quadrant Route Positioning | 4-Layer Narrow-Interface Architecture |
-| :---: | :---: |
-| <img src="examples/01-vla-vs-explicit-slam/figures/fig1_quadrant.png" alt="VLA vs SLAM Quadrant" width="100%"> | <img src="examples/01-vla-vs-explicit-slam/figures/fig2_architecture.png" alt="VLA vs SLAM Architecture" width="100%"> |
-
-| TCO Breakdown & Drift Capture-Region Gate | Auto-Generated 60-Critique Cross-Review Matrix |
-| :---: | :---: |
-| <img src="examples/01-vla-vs-explicit-slam/figures/fig3_cost_and_drift.png" alt="VLA Cost and Drift" width="100%"> | <img src="examples/01-vla-vs-explicit-slam/figures/fig4_debate_matrix.png" alt="VLA 60-Critique Matrix" width="100%"> |
-
-#### Case 02 · Robotics Strategy: 3–5 Year SLAM Commercial Breakout ([`examples/02-slam-next-breakout/`](examples/02-slam-next-breakout/))
-| 8-Direction Commercial Potential Quadrant | Rollbackable Long-Term MapOps Closed Loop |
-| :---: | :---: |
-| <img src="examples/02-slam-next-breakout/figures/fig1_quadrant.png" alt="SLAM Breakout Quadrant" width="100%"> | <img src="examples/02-slam-next-breakout/figures/fig2_architecture.png" alt="MapOps Architecture" width="100%"> |
-
-| 5-Site vs. 30-Site Economics Breakeven | Auto-Generated 18-Critique Cross-Review Matrix |
-| :---: | :---: |
-| <img src="examples/02-slam-next-breakout/figures/fig3_cost_comparison.png" alt="SLAM Cost Comparison" width="100%"> | <img src="examples/02-slam-next-breakout/figures/fig4_debate_matrix.png" alt="SLAM 18-Critique Matrix" width="100%"> |
-
-#### Case 03 · AI Engineering: Frontend Engineers vs. AI Coding Agents ([`examples/03-frontend-vs-ai-agent/`](examples/03-frontend-vs-ai-agent/))
-| Frontend Segment Automation vs. Stickiness Quadrant | Four-Lever Headcount Transmission & Dual-Track Validation |
-| :---: | :---: |
-| <img src="examples/03-frontend-vs-ai-agent/figures/fig1_quadrant.png" alt="Frontend AI Quadrant" width="100%"> | <img src="examples/03-frontend-vs-ai-agent/figures/fig2_architecture.png" alt="Four-Lever Framework" width="100%"> |
-
-| 2029 Headcount Scenarios & Demand/Review Sensitivity | Auto-Generated 28-Critique Cross-Review Matrix |
-| :---: | :---: |
-| <img src="examples/03-frontend-vs-ai-agent/figures/fig3_headcount_scenarios.png" alt="Frontend Headcount Scenarios" width="100%"> | <img src="examples/03-frontend-vs-ai-agent/figures/fig4_debate_matrix.png" alt="Frontend 28-Critique Matrix" width="100%"> |
+| **AI Coding / Labor** | Will AI Coding Agents Massively Replace Traditional Frontend Engineers Within 3 Years? | 3 seats · 28 critiques · 6 primary studies (Stanford ADP, METR RCT, SO 2025, BLS) · 4 charts | [Markdown](examples/03-frontend-vs-ai-agent/report.md) · [Offline HTML](examples/03-frontend-vs-ai-agent/report.html) · [Word](examples/03-frontend-vs-ai-agent/report.docx) |
+| **Embodied AI / Robotics** | Will End-to-End VLA Replace Explicit SLAM in Mobile Manipulation Within 3 Years? | 3 seats · 60 critiques · 12 arXiv papers (RT-2, OpenVLA, π0, ORB-SLAM3, FAST-LIO2, etc.) · 4 charts | [Markdown](examples/01-vla-vs-explicit-slam/report.md) · [Offline HTML](examples/01-vla-vs-explicit-slam/report.html) · [Word](examples/01-vla-vs-explicit-slam/report.docx) |
+| **Robotics Strategy** | Where Will SLAM Break Out Commercially in the Next 3–5 Years? | 3 seats · 18 critiques · 8 industry & paper receipts (IFR, DHL×Locus, LT-mapper, DynaMem, etc.) · 4 charts | [Markdown](examples/02-slam-next-breakout/report.md) · [Offline HTML](examples/02-slam-next-breakout/report.html) · [Word](examples/02-slam-next-breakout/report.docx) |
 
 ---
 
-## Quick Start (3 Steps)
+## Quick Start in 3 Steps
 
-### Step 1 · Install CoAgents into Your Agent Skills Directory
+Core orchestration and offline HTML export rely **solely on the Python 3.9+ standard library** (zero mandatory third-party packages).
+
+### 1. Clone into Your Agent Skills Directory
+
+Drop CoAgents into the Skills directory used by Codex, Antigravity, Claude Code, etc. (e.g. `~/.agents/skills/CoAgents`):
 
 ```bash
 git clone https://github.com/zxinwang/CoAgents.git ~/.agents/skills/CoAgents
 ```
 
-### Step 2 · Run `--doctor` Health Check (Zero Model Calls, Zero Credential Reads)
+### 2. Run `--doctor` (Zero Model Calls, Zero Credential Reads)
 
 ```bash
 python ~/.agents/skills/CoAgents/scripts/probe_env.py --doctor
 ```
 
-`--doctor` prints your active Python interpreter (`sys.executable`), checks `codex` / `codebuddy` / `agy` installation & login status, verifies optional `python-docx` and `matplotlib` availability (including automatic Windows Conda `Library/bin` DLL compatibility), and gives copy-pasteable one-line setup commands.
+`--doctor` prints your active Python path, installed/logged-in external CLIs, and optional package status. To enable cross-family multi-model debates, install and log in to any of the supported CLIs:
 
-#### External Multi-Model CLI Setup Reference
-
-| CLI | Windows (PowerShell) Install | macOS / Linux Install | Login Command |
+| CLI | Windows (PowerShell) Install | macOS / Linux Install | Login |
 |---|---|---|---|
 | **Codex** | `npm install -g @openai/codex` | `npm install -g @openai/codex` | `codex login` |
-| **CodeBuddy** | `irm https://copilot.tencent.com/cli/install.ps1 \| iex` | `curl -fsSL https://copilot.tencent.com/cli/install.sh \| bash` | `codebuddy` (follow prompt or `/login`) |
-| **Antigravity (`agy`)** | `irm https://antigravity.google/cli/install.ps1 \| iex` | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` | `agy` (follow interactive login) |
+| **CodeBuddy** | `irm https://copilot.tencent.com/cli/install.ps1 \| iex` | `curl -fsSL https://copilot.tencent.com/cli/install.sh \| bash` | Run `codebuddy` and follow prompt / `/login` |
+| **Antigravity (`agy`)** | `irm https://antigravity.google/cli/install.ps1 \| iex` | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` | Run `agy` and follow interactive login |
 
-Optional packages for **HD charts** & **Word (`.docx`) export**:
+Optional packages for **auto-generated HD charts** and **Word (`.docx`) export** (gracefully degrades to HTML + Markdown when omitted):
 
 ```bash
 python -m pip install python-docx matplotlib
 ```
 
-### Step 3 · Smoke-Verify Pinned External Slugs (Optional, for L2 Heterogeneous Mode)
+*(Includes automatic Windows Conda `Library/bin` DLL compatibility — no manual `conda activate` needed. For external L2 CLIs, run the one-line `--refresh --smoke CLI=MODEL` command shown by `--doctor` once every 24h.)*
 
-```bash
-python ~/.agents/skills/CoAgents/scripts/probe_env.py --refresh --smoke codex=<MODEL_SLUG> --smoke codebuddy=<MODEL_SLUG>
-```
-
----
-
-## One-Sentence Zero-Config Launch & Pre-flight Flow
-
-Simply send one sentence to any Agent that loads CoAgents:
+### 3. Start with One Sentence
 
 ```text
-用 CoAgents 辩论：未来 3 年端到端 VLA 会取代移动操作中的显式 SLAM 吗？
+用 CoAgents 辩论：<your technical, architectural, or research question>
 ```
-
-1. **Silent Environment Probe & Neutral Briefing**: Auto-selects the default `deep` cross-family preset (up to 3 seats) and drafts a neutral `brief.md`.
-2. **Stage 0 Pre-flight Confirmation**: Displays a compact 5-column roster table, a link to `brief.md`, and a 3-choice prompt (`1. Start Now` / `2. Change Models or Preset` / `3. Edit Rounds or Brief`). If fewer than 2 cross-family external CLIs are available, a compact 2-line hint appears below pointing to `--doctor` (hidden automatically once your heterogeneous environment is ready).
-3. **Autonomous Execution & 3-Track Delivery**: Reply `1` (or `开跑`) to run Proposals → Blind Review → Cost-Conserving Revision → Evidence Verification → HD Charts → `final.md`, `final.html`, and `final.docx`.
 
 ---
 
-## Repository Structure
+## Technical Deep Dive (Click to Expand)
+
+<details>
+<summary><strong>⚙️ Six-Stage State Machine & L1 / L2 / L3 Channel Dispatch</strong></summary>
+
+1. **Stage 0 (Pre-flight & Confirmation)**: `probe_env.py` checks local capabilities & 24h smoke cache; `workspace.py init/prepare` locks the roster and shared `brief.md`. No debater starts before explicit user confirmation.
+2. **Stage 1 (Independent Proposals)**: Every seat drafts in a fresh isolated context with a mandatory ≤300-char executive summary, a falsifiable `Core Bet`, and `Sacrificed Tradeoffs`.
+3. **Stage 2 (Double-Blind Peer Review)**: `anonymize.py` creates random `job_...` routes and a private identity map. Reviews are capped at **3–5 high-SNR critiques (hard cap 6)**, forcing overlapping points to be merged.
+4. **Stage 3 (Cost-Conserving Revision)**: Debaters respond point-by-point (`Accept` / `Partial` / `Reject` / `Needs Experiment`) and deliver a full standalone revision in separate files.
+5. **Stage 4 (Round Gate)**: Judge verifies material changes and format warnings, deciding whether to run another blind review round or proceed to final synthesis.
+6. **Stage 5 (Unblinding, Evidence Verification & 3-Track Export)**: Restores identities, registers tool-verified evidence receipts (`workspace.py evidence`), renders 300 DPI charts via `render_charts.py`, and exports MD / HTML / DOCX via `export_report.py`.
+
+| Channel | Mechanism | Best For |
+|---|---|---|
+| **L2 (Recommended)** | Read-only headless adapters for `codex`, `codebuddy`, `agy` with pinned slugs | Automated cross-family debates & `--pure-judge` mode (0 host subagents competing) |
+| **L3 (File Handoff)** | Generates complete isolated prompt files; paste reply from any web/desktop model and say "continue" | Bringing any external model (Claude, Gemini, DeepSeek web, etc.) into the blind debate |
+| **L1 (Host Fallback)** | Host-native isolated Subagents | Instant out-of-the-box trials with zero external CLIs (auto-warns on same-origin priors) |
+
+</details>
+
+<details>
+<summary><strong>🔒 Blind Isolation, Cost Conservation, SHA-256 Ledger & Security Boundaries</strong></summary>
+
+- **Strict Template Isolation**: Runtime input packets are assembled per stage by `workspace.py`, injecting only debater templates — debaters never see `judge-verdict.md`.
+- **Anti-Sycophancy & Cost Conservation**: Any accepted addition of modules, compute, experiment arms, sites, or statistical work must explicitly state what is **cut or weakened**. Splicing every critique into a bloated frankenstein loses points; principled defense earns credit.
+- **Anti-Leak & Read-Only Sandboxing**: `anonymize.py` scans for identity leaks; L2 external CLIs execute in isolated temporary directories with tools, file writes, MCP servers, and session persistence disabled, communicating strictly via UTF-8 stdin/stdout.
+- **Zero Credential Access**: CoAgents never reads API keys, tokens, or auth files — external CLIs reuse your existing local login state exclusively. All historical artifacts are SHA-256 verified in `state.json`, the Skill directory stays read-only at runtime, and zero fake token/budget estimates are ever printed.
+
+</details>
+
+<details>
+<summary><strong>📁 Repository Layout & Scripts</strong></summary>
 
 ```text
 CoAgents/
-├── README.md                              # English documentation (main)
-├── README_zh.md                           # 简体中文完整文档
-├── SKILL.md                               # Skill entrypoint & Stage 0–5 orchestration spec
+├── README.md                              # English homepage
+├── README_zh.md                           # Simplified Chinese homepage
+├── SKILL.md                               # Skill entrypoint spec loaded by AI hosts
 ├── LICENSE                                # MIT License
-├── assets/
-│   └── workflow.png                       # Six-stage closed-loop architecture diagram
+├── assets/                                # Real HTML report screenshots for README
+│   ├── preview-cover.png
+│   ├── preview-critique.png
+│   └── preview-charts.png
 ├── scripts/
 │   ├── probe_env.py                       # Environment probe, --doctor, --preset & L2 adapters
 │   ├── workspace.py                       # State machine, atomic writes, L2/L3 dispatch & validators
 │   ├── anonymize.py                       # Private identity map, blind publishing & leak scanner
-│   ├── render_charts.py                   # 300 DPI consulting chart & auto debate matrix engine
+│   ├── render_charts.py                   # 300 DPI consulting charts & auto debate matrix engine
 │   └── export_report.py                   # Self-contained offline HTML & Word (.docx) exporter
 ├── templates/                             # Isolated debater templates & judge-only verdict spec
 ├── references/                            # Channel contracts (adapters.md) & rubric (rubric.md)
-└── examples/                              # 3 desensitized showcase cases (MD + HTML + DOCX + PNGs)
+└── examples/                              # 3 desensitized cross-domain showcase cases (MD/HTML/DOCX/PNGs)
     ├── 01-vla-vs-explicit-slam/
     ├── 02-slam-next-breakout/
     └── 03-frontend-vs-ai-agent/
 ```
 
+</details>
+
 ---
-
-## Security, Privacy & Read-Only Guarantees
-
-- **Zero Secret / Token File Access**: CoAgents never reads API keys, auth tokens, or credential files; external CLIs reuse your existing local login state exclusively.
-- **Isolated Read-Only L2 Execution**: External debaters run in isolated temporary directories with file writes, tools, and MCP servers disabled, communicating strictly over UTF-8 stdin/stdout.
-- **Immutable Audit Trail**: Every registered brief, draft, blind review, response, and revision is SHA-256 verified against `state.json`. The Skill directory itself remains read-only at runtime.
-- **Zero Fake Budget Estimation**: CoAgents never fabricates token or cost estimates—focusing strictly on verified progress, critique telemetry, and evidence receipts.
 
 ## License
 

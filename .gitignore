@@ -1,0 +1,33 @@
+# CoAgents runtime & local debate artifacts
+.coagents/
+.research-debate/
+.cache/
+round_*/
+handoff/
+private/
+final/
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+
+# Temporary exports & editor/OS files
+*.tmp
+*.bak
+*.log
+*.swp
+*.swo
+~$*.docx
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Keep curated showcase examples
+!examples/
+!examples/**

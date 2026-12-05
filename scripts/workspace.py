@@ -1,0 +1,1196 @@
+"""Judge-only state, validation, and runtime paths for CoAgents."""
+import argparse
+import contextlib
+import datetime as dt
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import time
+import uuid
+
+sys.dont_write_bytecode = True
+
+SKILL = Path(__file__).resolve().parents[1]
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+DEBATE_NAME = re.compile(r"\d{8}-\d{4}-[a-z0-9][a-z0-9-]{0,60}(?:-\d{2,})?\Z")
+STATES = ("pending", "running", "completed", "failed", "manual_pending")
+KINDS = ("report", "review", "response", "final", "generic")
+CHANNELS = ("L1", "L2", "L3")
+DEFAULT_SOURCE = "宿主默认模型"
+DEFAULT_L2_TIMEOUT = 600
+MAX_CRITIQUES_PER_REVIEW = 6
+RECOMMENDED_MIN_CRITIQUES = 3
+STAGE_TEMPLATES = {
+    1: "templates/debater-proposal.md",
+    2: "templates/debater-review.md",
+    3: "templates/debater-response.md",
+}
+CITATION = re.compile(
+    r"""https?://[^\s<>"')\]，。；：！？、）】」』]+|www\.[^\s<>"')\]，。；：！？、）】」』]+|(?<![\w.])10\.\d{4,9}/[\w./:;()\-]+"""
+    r"""|\b(?:arxiv|pmid|pmcid|ieee(?:\s+xplore)?)\s*[:：#]?\s*(?:PMC)?\d[\d./-]*(?:v\d+)?"""
+    r"""|\b\d{4}\.\d{4,5}(?:v\d+)?\b""", re.I)
+MEASURE = re.compile(
+    r"(?<![A-Za-z0-9_.])\d+(?:[.,]\d+)?\s*(?:个百分点|%|％|ms(?![A-Za-z])|Hz(?![A-Za-z])|GiB(?![A-Za-z])|MiB(?![A-Za-z])|GB(?![A-Za-z])|MB(?![A-Za-z])"
+    r"|fps(?![A-Za-z])|mm(?![A-Za-z])|cm(?![A-Za-z])|m/s(?![A-Za-z])|[kM]?Wh(?![A-Za-z])|W(?![A-Za-z])|毫秒|秒|厘米|毫米|米|分贝|倍|次/小时)"
+    r"|(?:准确率|召回率|成功率|误报率|耗时|延迟|ATE|RMSE|P99|p95)\s*[=:：<>≥≤]+\s*\d+(?:\.\d+)?",
+    re.I)
+RECEIPT = re.compile(r"\[已核实:([A-Za-z0-9_-]+)\]")
+REVIEW_HEADING = re.compile(
+    r"^[ \t]*#{2,6}[ \t]*(?:\*\*)?(C\d{2,})[ \t]*[|｜][ \t]*(硬伤纠错|权衡分歧)[ \t]*[|｜][ \t]*(致命缺陷|主要问题|轻微建议)[ \t]*(?:\*\*)?[ \t]*#*[ \t]*$",
+    re.M)
+RESPONSE_HEADING = re.compile(
+    r"^[ \t]*#{2,6}[ \t]*(?:\*\*)?(Review_\d{2,})[ \t]*[/／][ \t]*(C\d{2,})[ \t]*[|｜][ \t]*(接受|部分接受|拒绝|需实验验证)[ \t]*(?:\*\*)?[ \t]*#*[ \t]*$",
+    re.M)
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="microseconds")
+
+
+def emit(value):
+    print(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def read_json(path):
+    with path.open(encoding="utf-8-sig") as stream:
+        return json.load(stream)
+
+
+def runtime_path(path):
+    path = Path(path).expanduser().resolve()
+    for protected in (SKILL.parent, Path.home() / ".agents" / "skills",
+                      Path.home() / ".codex" / "skills",
+                      Path.home() / ".workbuddy" / "skills"):
+        protected = protected.resolve()
+        require(path != protected and protected not in path.parents,
+                "runtime data must be outside Skill directories")
+    return path
+
+
+def inside(root, relative):
+    relative = Path(relative)
+    require(not relative.is_absolute() and not relative.anchor
+            and ".." not in relative.parts and relative.parts
+            and all(not re.search(r'[:*?"<>|\x00-\x1f]', part)
+                    and not part.endswith((".", " ")) for part in relative.parts),
+            "expected a safe relative path")
+    path = root / relative
+    resolved = path.resolve()
+    require(root in resolved.parents and resolved == path,
+            "path escapes the debate or uses a link")
+    return path
+
+
+def publish(path, data, replace=False):
+    """Use a same-directory temp; hard link creation reserves new paths atomically."""
+    fd, temp_name = tempfile.mkstemp(prefix=".debate-", dir=path.parent)
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if replace:
+            os.replace(temp, path)
+        else:
+            os.link(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def publish_json(path, value, replace=False):
+    publish(path, (json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+            .encode("utf-8"), replace)
+
+
+def debate_root(value):
+    path = runtime_path(value)
+    require(path.parent.name == "debates" and path.parent.parent.name == ".coagents"
+            and DEBATE_NAME.fullmatch(path.name) and inside(path, "state.json").is_file(),
+            "expected an initialized debate directory")
+    return path
+
+
+@contextlib.contextmanager
+def judge_lock(root, *, wait=0):
+    """OS lock released on process exit, including after interruption."""
+    with inside(root, ".state.lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            acquire = lambda: msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            acquire = lambda: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        deadline = time.monotonic() + wait
+        while True:
+            lock.seek(0)
+            try:
+                acquire()
+                break
+            except OSError as error:
+                if (error.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}
+                        or time.monotonic() >= deadline):
+                    raise
+                time.sleep(0.05)
+        yield
+
+
+def append_event(root, event):
+    with inside(root, "events.jsonl").open("a+b") as stream:
+        if stream.seek(0, os.SEEK_END):
+            stream.seek(-1, os.SEEK_END)
+            if stream.read(1) != b"\n":
+                stream.write(b"\n")
+        stream.write((json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+                      + "\n").encode("utf-8"))
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def audit_snapshot(root, state, action, *, requested=False):
+    if not (requested or state["config"]["audit"]):
+        return None
+    entry = inside(root, f"audit/{state['revision']:06d}-{action}-{uuid.uuid4().hex[:8]}.json")
+    entry.parent.mkdir(exist_ok=True)
+    publish_json(entry, {"event": action, "state": state})
+    return entry.relative_to(root).as_posix()
+
+
+def commit(root, state, action, **details):
+    state["revision"] += 1
+    state["updated_at"] = now()
+    publish_json(inside(root, "state.json"), state, replace=True)
+    try:
+        append_event(root, {"revision": state["revision"], "at": state["updated_at"],
+                            "event": action, "stage": state["stage"],
+                            "round": state["round"], **details})
+    except (OSError, ValueError):
+        print("WARNING: state committed; event logging failed; use status before retrying",
+              file=sys.stderr)
+    try:
+        audit_snapshot(root, state, action)
+    except (OSError, ValueError):
+        print("WARNING: state committed; optional audit write failed", file=sys.stderr)
+
+
+def identifiers(values):
+    require(all(NAME.fullmatch(value) for value in values), "invalid identifier")
+    require(len({value.casefold() for value in values}) == len(values),
+            "identifiers must be unique (case-insensitive)")
+    return values
+
+
+def options(values, participants, flag, *, max_length=100):
+    result = {}
+    for item in values:
+        key, sep, value = item.partition("=")
+        require(sep and key in participants and key not in result and value.strip()
+                and "\n" not in value and "\r" not in value and len(value.strip()) <= max_length,
+                f"{flag} requires a unique PARTICIPANT=VALUE")
+        result[key] = value.strip()
+    return result
+
+
+def roster_config(args):
+    participants = identifiers(args.participant)
+    require(len(participants) >= 2, "at least two participants are required")
+    require(args.max_rounds in range(1, 7), "max rounds must be 1–6")
+    channels = options(args.channel, participants, "--channel")
+    require(set(channels.values()) <= set(CHANNELS), "channels must be L1, L2 or L3")
+    displays = options(args.display, participants, "--display")
+    sources = options(args.model_source, participants, "--model-source")
+    bindings = options(args.l2, participants, "--l2", max_length=160)
+    l2 = {}
+    if bindings:
+        from probe_env import L2_CLIS, model_slug
+        for key, value in bindings.items():
+            cli, sep, model = value.partition(":")
+            require(sep and cli in L2_CLIS and model_slug(model),
+                    "--l2 expects SEAT=codex:MODEL, SEAT=agy:MODEL or SEAT=codebuddy:MODEL")
+            l2[key] = {"cli": cli, "model": model}
+    require(set(l2) == {key for key in participants if channels.get(key) == "L2"},
+            "each L2 seat needs one pinned CLI/model and only L2 seats accept --l2")
+    for key, value in options(args.l2_timeout, participants, "--l2-timeout").items():
+        require(key in l2 and value.isascii() and value.isdecimal() and 1 <= int(value) <= 900,
+                "--l2-timeout expects an L2 SEAT=SECONDS (1–900)")
+        l2[key]["timeout"] = int(value)
+    require(not args.pure_judge or all(channels.get(key) in {"L2", "L3"} for key in participants),
+            "Pure Judge admits only L2/L3 seats")
+    skill_paths = [str(Path(item).expanduser().resolve()) for item in args.skill]
+    require(all(Path(item).is_file() and Path(item).name == "SKILL.md" for item in skill_paths),
+            "each authorized Skill must point to an existing SKILL.md")
+    require(not (args.skill_policy == "off" and skill_paths), "off policy accepts no Skill paths")
+    require(args.skill_policy != "required" or skill_paths, "required policy needs a Skill path")
+    return {
+        "participants": participants, "max_rounds": args.max_rounds, "review_mode": args.review_mode,
+        "skill_policy": args.skill_policy, "skills": skill_paths, "audit": args.audit,
+        "channels": {key: channels.get(key, "L1") for key in participants},
+        "display": {key: displays.get(key, key) for key in participants},
+        "model_sources": sources, "pure_judge": args.pure_judge, "l2": l2,
+    }
+
+
+def init(args):
+    workspace = runtime_path(args.workspace)
+    require(workspace.is_dir(), "workspace must be an existing directory")
+    config = roster_config(args)
+    require(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,60}", args.slug),
+            "slug must use lowercase ASCII letters, digits and hyphens")
+    base = inside(workspace, ".coagents/debates")
+    base.mkdir(parents=True, exist_ok=True)
+    prefix = f"{dt.datetime.now():%Y%m%d-%H%M}-{args.slug}"
+    for counter in range(1, 1001):
+        root = inside(base, prefix if counter == 1 else f"{prefix}-{counter:02d}")
+        try:
+            root.mkdir()
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise ValueError("no free debate directory for this slug")
+    created = now()
+    state = {
+        "schema": 2, "stage": 0, "round": 0, "revision": 0, "created_at": created,
+        "updated_at": created, "confirmed": False, "closed": False, "config": config,
+        "excluded": [], "exclusion_reasons": {}, "tasks": {}, "paths": {}, "gates": [],
+        "review_assignments": {}, "evidence": {},
+    }
+    publish_json(root / "state.json", state)
+    append_event(root, {"revision": 0, "at": created, "event": "init", "stage": 0, "round": 0})
+    audit_snapshot(root, state, "init")
+    emit({"debate": str(root), "stage": 0})
+
+
+def configure(root, state, args):
+    require(state["stage"] == 0 and not state["confirmed"], "only unconfirmed debates can be configured")
+    state["config"] = roster_config(args)
+    commit(root, state, "configure")
+    emit({"stage": 0, "config": state["config"]})
+
+
+def l2_entry(root, binding):
+    from probe_env import ready_entry
+
+    require(binding, "missing pinned CLI and model")
+    return ready_entry(root.parents[2], binding["cli"], binding["model"])
+
+
+def prepare(root, state, _args):
+    require(state["stage"] == 0 and not state["confirmed"], "confirmation sheet is only for stage 0")
+    inspect_artifact(root, state, "brief.md", "generic")
+    config = state["config"]
+    keys = config["participants"]
+    def cell(value):
+        return value.replace("|", "／").replace("<", "＜").replace(">", "＞")
+    skills = "、".join(f"`{path}`" for path in config["skills"]) or "无"
+    mode = "纯裁判（0 个宿主原生 Subagent 参战），" if config.get("pure_judge") else ""
+    print(f"{mode}拟安排 {len(keys)} 位辩手，最多 {config['max_rounds']} 轮，已授权 Skill：{skills}。")
+    print("\n| 席位 | 参与 Agent | CLI / 通道 | 精确模型 slug / 来源 | 连通状态 |"
+          "\n|---|---|---|---|---|")
+    ready_l2_families = set()
+    ready_l2_count = 0
+    for index, key in enumerate(keys, 1):
+        channel = config["channels"][key]
+        if channel == "L2":
+            binding = config["l2"][key]
+            cli, specified = binding["cli"], binding["model"]
+            try:
+                l2_entry(root, binding)
+                connected = "已通过连通实测"
+                ready_l2_count += 1
+                ready_l2_families.add(re.split(r"[-.0-9]", specified.lower(), maxsplit=1)[0])
+            except (OSError, ValueError):
+                connected = "未通过有效连通实测"
+        else:
+            cli = "宿主 Subagent / L1" if channel == "L1" else "文件接力 / L3"
+            specified = config["model_sources"].get(
+                key, DEFAULT_SOURCE if channel == "L1" else "用户在外部宿主选择")
+            connected = "宿主原生" if channel == "L1" else "待接力"
+        print(f"| {index} | {cell(config['display'][key])} | {cell(cli)} | "
+              f"{cell(specified)} | {cell(connected)} |")
+    if all(config["channels"][key] == "L1"
+           and config["model_sources"].get(key, DEFAULT_SOURCE) == DEFAULT_SOURCE for key in keys):
+        print("\n**同源模型提醒：** 全席采用同一宿主默认模型，独立上下文之间仍可能有相似偏差。")
+    if len(keys) == 2:
+        print("\n两席阵容每篇仅有一名非作者评审。")
+    brief = inside(root, "brief.md").as_posix()
+    print(f"\n[查看中立任务书 brief.md](<{brief}>)")
+    print("\n**请选择下一步（直接回复数字或用自然语言说明）：**\n"
+          "1. **直接开跑**：按上述阵容与任务书启动辩论\n"
+          "2. **换模型或切换预设**：更换席位模型、切换快速局（`quick`）或开启纯裁判（`Pure Judge`）\n"
+          "3. **修改轮数或任务书**：调整最大辩论轮数、补充约束或修改 `brief.md`\n\n"
+          "当前仅完成筹备，正式研究尚未启动。")
+    if ready_l2_count == 0 or len(ready_l2_families) < 2:
+        print("\n> 提示：当前可用外部 CLI 不足或暂未形成跨模型家族配阵，可直接回复「开跑」以当前/宿主模式运行；\n"
+              "> 如需接入多模型异构辩论，请执行 `python scripts/probe_env.py --doctor` 查看 `codex` / `codebuddy` / `agy` 的一键安装与登录指引。")
+
+
+def record_evidence(root, state, args):
+    require(not state["closed"] and NAME.fullmatch(args.id), "invalid evidence ID or closed debate")
+    require(args.id not in state["evidence"], "evidence ID already registered")
+    require(args.receipt.strip() and args.source.strip(), "source and tool receipt are required")
+    state["evidence"][args.id] = {"source": args.source.strip(), "receipt": args.receipt.strip(),
+                                 "mode": args.mode}
+    commit(root, state, "evidence", id=args.id)
+    emit(state["evidence"][args.id])
+
+
+def evidence_warnings(body, evidence):
+    warnings = []
+    for line_no, line in enumerate(body.splitlines(), 1):
+        if "[待实证]" in line:
+            continue
+        proofs = [evidence[key] for key in RECEIPT.findall(line) if key in evidence]
+        for citation in CITATION.findall(line):
+            value = citation.rstrip(".,;:!?，。；：！？）】")
+            if not any(value.casefold() == proof["source"].casefold() for proof in proofs):
+                warnings.append(f"line {line_no}: link or publication ID requires [待实证] or matching evidence: {value}")
+        if "[设定值]" not in line:
+            # Publication identifiers contain digits with no measurement meaning.
+            for metric in dict.fromkeys(MEASURE.findall(CITATION.sub("", line))):
+                normalized = re.sub(r"\s+", "", metric).casefold()
+                if not any(proof["mode"] == "measured" and
+                           normalized == re.sub(r"\s+", "", proof["source"]).casefold()
+                           for proof in proofs):
+                    warnings.append(f"line {line_no}: metric requires [待实证], [设定值] or a measured receipt: {metric}")
+    return warnings
+
+
+def verify_final_revision(root, original_sha256, current_sha256):
+    """Keep the closed state's registration anchored to its original report."""
+    revision = read_json(inside(root, "final/revision_v2.json"))
+    require(isinstance(revision, dict) and revision.get("schema") == 1
+            and revision.get("original_sha256") == original_sha256
+            and revision.get("sha256") == current_sha256,
+            "current final.md does not match its revision manifest")
+    original = inside(root, "final/archive_v1/final.md").read_bytes()
+    require(hashlib.sha256(original).hexdigest() == original_sha256,
+            "archived original final.md does not match the closed state")
+
+
+def inspect_artifact(root, state, relative, kind):
+    path = inside(root, relative)
+    relative = path.relative_to(root).as_posix()
+    require(relative in {"brief.md", "final/final.md"} or
+            (re.fullmatch(r"(?:round_0[0-6]|handoff)/.+", relative)
+             and path.suffix.lower() in {".md", ".json", ".txt"}),
+            "artifact must be a debate document")
+    with path.open("rb") as stream:
+        data = stream.read()
+    body = data.decode("utf-8-sig")
+    require(bool(body.strip()), f"empty artifact: {relative}")
+    digest = hashlib.sha256(data).hexdigest()
+    prior = next((entry for entry in state["paths"].values()
+                  if entry["path"].casefold() == relative.casefold()), None)
+    if prior:
+        if (relative == "final/final.md" and state.get("closed")
+                and inside(root, "final/revision_v2.json").is_file()):
+            verify_final_revision(root, prior["sha256"], digest)
+        else:
+            require(prior["sha256"] == digest, f"historical artifact changed: {relative}")
+    chinese = len(re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+                            r"\U00020000-\U000323af]", body))
+    ascii_words = len(re.findall(r"[A-Za-z]+(?:[-'][A-Za-z]+)*", body))
+    units = chinese + ascii_words
+    if kind == "generic":
+        parts = Path(relative).parts
+        kind = ("final" if relative == "final/final.md" else
+                "report" if len(parts) > 2 and parts[1] in {"raw_reports", "revisions", "proposals"} else
+                "review" if len(parts) > 2 and parts[1] in {"raw_reviews", "reviews_blind"} else
+                "response" if len(parts) > 2 and parts[1] == "responses" else kind)
+    warnings = evidence_warnings(body, state["evidence"]) if kind in {"report", "review", "final"} else []
+    return {"path": relative, "sha256": digest, "bytes": len(data), "units": units,
+            "kind": kind, "warnings": warnings + (prior.get("format_warnings", []) if prior else [])}
+
+
+def register(state, label, record):
+    require(NAME.fullmatch(label), "invalid artifact label")
+    for old_label, old in state["paths"].items():
+        require(old_label.casefold() != label.casefold(), "artifact label already registered")
+        require(old["path"].casefold() != record["path"].casefold(),
+                "artifact path already registered; use a new version path")
+    state["paths"][label] = record
+
+
+def verify_history(root, state):
+    problems = []
+    for label, entry in state["paths"].items():
+        try:
+            inspect_artifact(root, state, entry["path"], entry["kind"])
+        except (OSError, ValueError) as error:
+            problems.append({"label": label, "error": str(error)})
+    return problems
+
+
+def validate(root, state, args):
+    if args.path is None:
+        require(args.record is None, "--record requires an artifact path")
+        problems = verify_history(root, state)
+        warnings = {}
+        for label, entry in state["paths"].items():
+            if not any(problem["label"] == label for problem in problems):
+                found = inspect_artifact(root, state, entry["path"], entry["kind"])["warnings"]
+                if found:
+                    warnings[label] = found
+        emit({"ok": not problems, "checked": len(state["paths"]),
+              "problems": problems, "warnings": warnings})
+        return int(bool(problems))
+    record = inspect_artifact(root, state, args.path, args.kind)
+    if not any(item["path"].casefold() == record["path"].casefold() for item in state["paths"].values()):
+        body = inside(root, record["path"]).read_text(encoding="utf-8-sig")
+        record["format_warnings"] = validate_deliverable(root, state, None, record["kind"], body)
+        record["warnings"].extend(record["format_warnings"])
+    if args.record:
+        require(not state["closed"], "debate is closed")
+        register(state, args.record, record)
+        commit(root, state, "artifact", label=args.record)
+    emit({"ok": True, **record})
+    return 0
+
+
+def status(root, state, args):
+    problems = verify_history(root, state)
+    latest = None
+    logged_gates = []
+    log_issues = []
+    try:
+        with inside(root, "events.jsonl").open(encoding="utf-8") as stream:
+            for line_no, line in enumerate(stream, 1):
+                try:
+                    event = json.loads(line)
+                    revision = event["revision"]
+                    if event.get("previous_stage") == 4:
+                        logged_gates.append(event.get("gate"))
+                    require(isinstance(revision, int), "invalid event revision")
+                    if latest is not None and revision != latest + 1:
+                        log_issues.append(f"revision gap at line {line_no}")
+                    latest = revision
+                except (TypeError, ValueError, KeyError):
+                    log_issues.append(f"invalid event at line {line_no}")
+    except (OSError, UnicodeError) as error:
+        log_issues.append(str(error))
+    if latest != state["revision"]:
+        log_issues.append("latest event does not match state revision")
+    if logged_gates != state["gates"]:
+        log_issues.append("gate events do not match state")
+    audit_path = audit_snapshot(root, state, "status", requested=True) if args.audit else None
+    emit({"debate": str(root), "state": state, "history_ok": not problems,
+          "history_problems": problems, "log_warnings": log_issues, "audit_path": audit_path})
+    return int(bool(problems))
+
+
+def make_dir(root, state, args):
+    require(not state["closed"], "debate is closed")
+    require(re.fullmatch(r"(?:round_0[0-6]|handoff|final|private)"
+                         r"(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)*", args.path),
+            "use a permitted runtime directory")
+    target = inside(root, args.path)
+    target.mkdir(parents=True, exist_ok=True)
+    emit({"directory": str(target)})
+
+
+def active_tasks(state):
+    return [task for task in state["tasks"].values()
+            if (task["stage"], task["round"]) == (state["stage"], state["round"])
+            and task["status"] != "completed" and not task.get("skipped")]
+
+
+def effective(state):
+    return set(state["config"]["participants"]) - set(state["excluded"])
+
+
+def current_tasks(state):
+    return [task for task in state["tasks"].values()
+            if (task["stage"], task["round"]) == (state["stage"], state["round"])
+            and task["participant"] in effective(state)]
+
+
+def slots(stage):
+    return {1: {"raw_reports": "report"}, 2: {"raw_reviews": "review"},
+            3: {"responses": "response", "revisions": "report"}}[stage]
+
+
+def output_paths(task):
+    stem = f"{task['route']}-a{task['attempt']}"
+    return {slot: f"round_{task['round']:02d}/{slot}/{stem}.md"
+            for slot in slots(task["stage"])}
+
+
+def published_text(root, state, relative):
+    entry = next((item for item in state["paths"].values() if item["path"] == relative), None)
+    require(entry, f"register this input first: {relative}")
+    raw = inside(root, relative).read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == entry["sha256"], f"historical artifact changed: {relative}")
+    return raw.decode("utf-8-sig")
+
+
+def proposal_for(root, participant):
+    proposals = read_json(inside(root, "private/identity_map.json"))["proposals"]
+    alias = next((alias for alias, who in proposals.items() if who == participant), None)
+    require(alias, "no proposal alias for participant")
+    return alias
+
+
+def reviews_for(state, participant):
+    return sorted(alias for alias, entry in state["review_assignments"].items()
+                  if entry["round"] == state["round"] and entry["author"] == participant)
+
+
+def split_sections(body, pattern):
+    matches = list(pattern.finditer(body))
+    for i, match in enumerate(matches):
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(body)
+        yield match, body[match.end():end]
+
+
+FIELD_LABEL = re.compile(
+    r"(?:\*\*|__)?(?P<name>锚点|理由|成本变化|删减或弱化|替代代价)"
+    r"(?:\*\*|__)?[ \t]*[：:](?:\*\*|__)?[ \t]*")
+NO_COST = re.compile(r"^无(?:$|[\s（(，,。；;：:、—–-])")
+
+
+def fields(body, warnings, context):
+    matches = list(FIELD_LABEL.finditer(body))
+    result = {}
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(body)
+        name = match["name"]
+        prefix = body[body.rfind("\n", 0, match.start()) + 1:match.start()].strip()
+        if prefix:
+            warnings.append(f"{context}: parsed inline or decorated field {name}")
+        result.setdefault(name, body[match.end():end].strip())
+    return result
+
+
+def report_sections(body):
+    headings = list(re.finditer(r"(?m)^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$", body))
+    sections = []
+    for index, match in enumerate(headings):
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(body)
+        title = re.sub(r"^(?:\d+[.、]|[一二三四五六七八九十]+、)[ \t]*", "", match[1].strip("*_ "))
+        title = re.split(r"[：:（(]", title, maxsplit=1)[0].strip()
+        sections.append((title, body[match.end():end].strip()))
+    return sections
+
+
+def validate_final(final):
+    headers = list(re.finditer(r"^(#{1,6})[ \t]+([^\r\n]+?)[ \t]*$", final, re.MULTILINE))
+    populated = []
+    for index, header in enumerate(headers):
+        end = next((following.start() for following in headers[index + 1:]
+                    if len(following[1]) <= len(header[1])), len(final))
+        section = final[header.end():end]
+        if any(line.strip() and not line.lstrip().startswith("#") for line in section.splitlines()):
+            populated.append(header[2].strip())
+    populated_set = set(populated)
+    classic_required = {"最推荐方案", "备选方案", "不推荐方案及原因", "适用条件",
+                        "未解争议", "下一步验证实验"}
+    if classic_required <= populated_set:
+        return
+    # Deep research report format: verify all core semantic pillars are populated.
+    normalized = [
+        re.sub(r"^(?:[一二三四五六七八九十]+、|\d+(?:\.\d+)*[.、\s]+)", "", title).strip("`*_ ")
+        for title in populated
+    ]
+    joined = "\n".join(normalized)
+    pillars = {
+        "核心结论或首选方案": r"核心结论|一页看懂|最推荐|首选",
+        "备选与横向对比": r"备选|对比|全景|路线",
+        "边界与不推荐或争议": r"不推荐|踩坑|红线|适用条件|边界|未解争议|局限",
+        "实证与验证实验": r"验证|实证|实验",
+    }
+    missing = [label for label, pattern in pillars.items() if not re.search(pattern, joined)]
+    require(not missing and len(populated) >= 4,
+            "final.md is missing required sections or content"
+            + (f" ({', '.join(missing)})" if missing else ""))
+
+
+def validate_deliverable(root, state, task, kind, body):
+    body = body.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
+    require(body, f"empty {kind} body")
+    warnings = []
+    if kind == "report":
+        sections = report_sections(body)
+        for flag in ("核心押注", "主动放弃的代价"):
+            require(any(title == flag and content for title, content in sections),
+                    f"report needs a populated section: {flag}")
+        top = re.sub(r"(?s)^---[ \t]*\n.*?\n---[ \t]*\n", "", body, count=1).lstrip()
+        top = re.sub(r"^#[ \t]+[^\n]*\n", "", top, count=1).lstrip()
+        summary = re.match(
+            r"^(?:#{1,6}[ \t]+)?(?:\*\*|__)?(?:结构化核心摘要|核心摘要|摘要)"
+            r"(?:\*\*|__)?[ \t]*(?:[：:](?:\*\*|__)?[ \t]*|\n)", top)
+        require(summary, "report needs a core summary at the top")
+        content = re.split(r"(?m)^[ \t]*#{1,6}[ \t]+", top[summary.end():], maxsplit=1)[0]
+        require(content.strip(), "report core summary is empty")
+        if len(re.sub(r"\s+", "", content)) > 300:
+            warnings.append("core summary exceeds 300 characters; keep the opening summary concise")
+    elif kind == "review":
+        items = list(split_sections(body, REVIEW_HEADING))
+        require(items and len({m[1] for m, _ in items}) == len(items),
+                "review needs unique structured criticism headings")
+        declared = re.findall(r"(?m)^[ \t]*#{2,6}[ \t]*(?:\*\*)?(C\d{2,})\b", body)
+        require(declared == [m[1] for m, _ in items], "review criticism heading lacks category or severity")
+        require(len(items) <= MAX_CRITIQUES_PER_REVIEW,
+                f"review has {len(items)} critiques, exceeding the hard limit of {MAX_CRITIQUES_PER_REVIEW}; "
+                "merge overlapping issues and focus on the top 3-5")
+        if len(items) < RECOMMENDED_MIN_CRITIQUES:
+            warnings.append(f"review has only {len(items)} critiques (recommended 3-5); Judge should check depth")
+        for match, section in items:
+            require(FIELD_LABEL.sub("", section).strip(" *\t\n-"), f"{match[1]} has no criticism body")
+            values = fields(section, warnings, match[1])
+            if not values.get("锚点"):
+                warnings.append(f"{match[1]}: Judge should check the cited passage")
+            if match[2] == "权衡分歧" and values.get("替代代价", "") in {"", "无", "不适用", "略", "待定"}:
+                warnings.append(f"{match[1]}: Judge should check the concrete cost of the alternative")
+    elif kind == "final":
+        validate_final(body)
+    elif kind == "response":
+        items = list(split_sections(body, RESPONSE_HEADING))
+        require(items, "response needs structured sections and stance labels")
+        declared = re.findall(r"(?m)^[ \t]*#{2,6}[ \t]*(?:\*\*)?(Review_\d{2,})\b", body)
+        require(declared == [m[1] for m, _ in items], "response heading lacks a valid stance label")
+        actual = set()
+        for match, section in items:
+            review_id, issue, choice = match.groups()
+            context = f"{review_id}/{issue}"
+            require(FIELD_LABEL.sub("", section).strip(" *\t\n-"), f"{context} has no response body")
+            require((review_id, issue) not in actual, f"{context} appears more than once")
+            actual.add((review_id, issue))
+            values = fields(section, warnings, context)
+            if not values.get("理由"):
+                warnings.append(f"{context}: Judge should check the rationale")
+            cost = values.get("成本变化", "")
+            if not cost:
+                warnings.append(f"{context}: Judge should check the reported cost change")
+            elif NO_COST.match(cost):
+                if cost != "无":
+                    warnings.append(f"{context}: parsed 无 with explanation; Judge should check for validation costs")
+            elif choice in {"接受", "部分接受"} and values.get("删减或弱化", "") in {"", "无", "不适用", "略", "待定"}:
+                warnings.append(f"{context}: Judge should check what capability is cut or weakened")
+        if task is not None:
+            alias = proposal_for(root, task["participant"])
+            expected = set()
+            for review_id in reviews_for(state, task["participant"]):
+                path = f"round_{task['round']:02d}/reviews_blind/{alias}/{review_id}.md"
+                review = published_text(root, state, path)
+                expected.update((review_id, match[1]) for match in REVIEW_HEADING.finditer(review))
+            require(expected and actual == expected, "response must cover each anonymous critique exactly once")
+    return warnings
+
+
+def record_task_outputs(root, state, task, entries):
+    planned = output_paths(task)
+    by_path = {path: slot for slot, path in planned.items()}
+    require(len(entries) == len(planned), "stage artifacts are incomplete")
+    for entry in entries:
+        label, sep, relative = entry.partition("=")
+        relative = Path(relative).as_posix()
+        slot = by_path.pop(relative, None)
+        require(sep and slot, "use the attempt-specific output paths assigned to this job")
+        kind = slots(task["stage"])[slot]
+        record = inspect_artifact(root, state, relative, kind)
+        raw = inside(root, relative).read_bytes()
+        require(hashlib.sha256(raw).hexdigest() == record["sha256"], "output changed before registration")
+        record["format_warnings"] = validate_deliverable(root, state, task, kind, raw.decode("utf-8-sig"))
+        record["warnings"].extend(record["format_warnings"])
+        register(state, label, record)
+        task["paths"].append(label)
+
+
+def packet_paths(task):
+    stage = {1: "agent", 2: "review", 3: "revise"}[task["stage"]]
+    base = f"handoff/round_{task['round']:02d}_{stage}_{task['route']}_a{task['attempt']}"
+    return {"prompt": base + "_prompt.md", "reply": base + "_reply.md"}
+
+
+def packet_text(root, state, task, *, l2=False):
+    destination = None if l2 else task["handoff"]["reply"]
+    stage = task["stage"]
+    participant = task["participant"]
+    template_rel = STAGE_TEMPLATES[stage]
+    rules = (SKILL / template_rel).read_text(encoding="utf-8-sig")
+    rubric = (SKILL / "references/rubric.md").read_text(encoding="utf-8-sig")
+    if stage == 1:
+        instruction = "独立完成中立任务书。独立形成判断。稿末填写两项自主承诺。"
+        inputs = [("共同任务书", published_text(root, state, "brief.md"))]
+        for skill in state["config"]["skills"]:
+            policy = "按授权必用" if state["config"]["skill_policy"] == "required" else "由你判断是否适用"
+            inputs.append((f"授权 Skill，{policy}，路径 {skill}", Path(skill).read_text(encoding="utf-8-sig")))
+    elif stage == 2:
+        alias = proposal_for(root, task["target"])
+        relative = f"round_{task['round']:02d}/proposals/{alias}.md"
+        instruction = (f"仅评审下列匿名提案。聚焦最高价值的 3–5 条批评（硬上限 {MAX_CRITIQUES_PER_REVIEW} 条，"
+                       "同类问题强制合并，优先致命缺陷与核心权衡分歧）。每条批评给出锚点、分类和严重等级。禁止推断或自报身份。")
+        inputs = [("匿名提案", published_text(root, state, relative))]
+    else:
+        original_stage = 1 if task["round"] == 1 else 3
+        previous = next(entry for entry in state["tasks"].values()
+                        if entry["stage"] == original_stage and entry["round"] == task["round"] - 1
+                        and entry["participant"] == participant and entry["status"] == "completed")
+        old_report = next(state["paths"][label]["path"] for label in previous["paths"]
+                          if state["paths"][label]["kind"] == "report")
+        alias = proposal_for(root, participant)
+        instruction = ("逐项回应并交付一份完整新稿。保留可辩护的核心权衡，只要接受或部分接受并新增模块、算力、实验臂、场景、日期簇或统计工作，"
+                       "必须填写“删减或弱化：”兑现成本守恒。有证据地坚持原方案可加分，禁止为凑数拒绝，也禁止为取悦评审拼接方案。"
+                       "\n修订稿只包含你自己的完整新方案，不要仿写或包含任何裁判终裁章节。"
+                       "\n依序输出两个精确分隔行：<!-- COAGENTS:RESPONSE --> 和 <!-- COAGENTS:REVISION -->。"
+                       "每个分隔行后放对应全文。分隔行前不加文字。")
+        inputs = [("你自己的上一版全文", published_text(root, state, old_report))]
+        for review_id in reviews_for(state, participant):
+            path = f"round_{task['round']:02d}/reviews_blind/{alias}/{review_id}.md"
+            inputs.append((review_id, published_text(root, state, path)))
+        require(len(inputs) > 1, "publish all anonymous feedback before creating the revision packet")
+    text = [
+        "# CoAgents 独立任务",
+        instruction,
+        "请只返回指定的 UTF-8 Markdown 全文。正文和文件不得包含可识别的身份、模型或宿主名称。",
+    ]
+    if l2:
+        text.append("完整输入由 Judge 通过标准输入提供。请勿调用工具或写盘，仅通过标准输出返回。")
+    else:
+        text.extend(("把外部模型回复原样存到下列路径后，回原对话回复“继续”。", destination))
+    text.append("## 稿件格式\n\n" + rules)
+    if stage != 1:
+        text.append("## 评分规范\n\n" + rubric)
+    text.extend(f"## 输入：{heading}\n\n{content}" for heading, content in inputs)
+    return ("\n\n".join(text).rstrip() + "\n").encode("utf-8")
+
+
+def publish_once(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        publish(path, data)
+    except FileExistsError:
+        require(path.read_bytes() == data, f"refusing to replace an earlier file: {path.name}")
+
+
+def manual_pending(root, state, task):
+    task["handoff"] = packet_paths(task)
+    data = packet_text(root, state, task)
+    task["handoff"]["prompt_sha256"] = hashlib.sha256(data).hexdigest()
+    return data
+
+
+def receive_outputs(root, state, task, original):
+    paths = output_paths(task)
+    body = original.decode("utf-8-sig")
+    if task["stage"] == 3:
+        normalized = body.strip()
+        wrapper = re.fullmatch(r"(?is)(`{3,}|~{3,})(?:markdown|md)?[ \t]*\r?\n(.*?)\r?\n\1", normalized)
+        if wrapper:
+            normalized = wrapper[2]
+        marker = re.compile(r"(?im)^[ \t]*<!--[ \t]*COAGENTS[ \t]*:[ \t]*(RESPONSE|REVISION)"
+                            r"[ \t]*-->[ \t]*\r?$")
+        sections = list(split_sections(normalized, marker))
+        require([match[1].upper() for match, _ in sections] == ["RESPONSE", "REVISION"],
+                "revision reply needs the two requested section markers")
+        parts = {slot: (value.strip() + "\n").encode("utf-8")
+                 for slot, (_, value) in zip(paths, sections)}
+    else:
+        parts = {next(iter(paths)): original}
+    entries = []
+    for slot, content in parts.items():
+        validate_deliverable(root, state, task, slots(task["stage"])[slot], content.decode("utf-8-sig"))
+    for slot, content in parts.items():
+        relative = paths[slot]
+        publish_once(inside(root, relative), content)
+        entries.append(f"{task['route']}-{slot}={relative}")
+    return entries
+
+
+def consume_handoff(root, state, args):
+    task = state["tasks"].get(args.id)
+    require(task and task["status"] == "manual_pending" and not task.get("skipped")
+            and (task["stage"], task["round"]) == (state["stage"], state["round"]),
+            "expected an active manual_pending task")
+    packet = task["handoff"]
+    prompt = inside(root, packet["prompt"])
+    if not prompt.exists():
+        data = packet_text(root, state, task)
+        require(hashlib.sha256(data).hexdigest() == packet["prompt_sha256"],
+                "packet inputs changed; recover original inputs or open a new attempt")
+        publish_once(prompt, data)
+    require(hashlib.sha256(prompt.read_bytes()).hexdigest() == packet["prompt_sha256"],
+            "handoff prompt changed")
+    reply = inside(root, packet["reply"])
+    if not reply.exists():
+        emit({"task": args.id, "status": "manual_pending", **packet})
+        return
+    original = reply.read_bytes()
+    require(bool(original.strip()), "empty handoff reply")
+    entries = receive_outputs(root, state, task, original)
+    receipt = inspect_artifact(root, state, packet["reply"], "generic")
+    require(receipt["sha256"] == hashlib.sha256(original).hexdigest(), "handoff reply changed while being read")
+    register(state, f"{task['route']}-reply", receipt)
+    args = argparse.Namespace(id=args.id, participant=None, target=None, status="completed",
+                              attempt=task["attempt"], decision=None, model=None, thread_id=None,
+                              artifact=entries, from_handoff=True)
+    return change_task(root, state, args)
+
+
+def change_task(root, state, args):
+    require(not state["closed"] and state["stage"] in {1, 2, 3},
+            "tasks are allowed only in execution stages")
+    require(NAME.fullmatch(args.id), "invalid task identifier")
+    tasks = state["tasks"]
+    task_id = next((key for key in tasks if key.casefold() == args.id.casefold()), args.id)
+    task = tasks.get(task_id)
+    prompt_data = None
+    if task is None:
+        require(args.status == "pending", "register a task as pending first")
+        require(args.participant in effective(state), "inactive or unknown participant")
+        if state["stage"] == 2:
+            require(args.target in effective(state) - {args.participant},
+                    "review needs an active target other than the reviewer")
+            alias = proposal_for(root, args.target)
+            published_text(root, state, f"round_{state['round']:02d}/proposals/{alias}.md")
+            existing = sum(task["target"] == args.target for task in current_tasks(state)
+                           if not task.get("skipped"))
+            if state["config"]["review_mode"] == "targeted":
+                require(existing < min(2, len(effective(state)) - 1), "target already has its review assignments")
+        else:
+            require(args.target is None, "target is only for reviews")
+            if state["stage"] == 3:
+                alias = proposal_for(root, args.participant)
+                assigned = reviews_for(state, args.participant)
+                require(assigned, "no anonymous reviews for this author")
+                for review_id in assigned:
+                    published_text(root, state,
+                                   f"round_{state['round']:02d}/reviews_blind/{alias}/{review_id}.md")
+        require(not any(entry["participant"] == args.participant
+                        and entry.get("target") == args.target for entry in current_tasks(state)),
+                "task already exists for this participant and target")
+        require(args.attempt is None and not (args.decision or args.artifact
+                or args.thread_id or args.model), "record runtime fields after registration")
+        task = tasks[task_id] = {
+            "participant": args.participant, "target": args.target,
+            "stage": state["stage"], "round": state["round"],
+            "status": "pending", "attempt": 0, "auto_attempts": 0,
+            "route": "job_" + uuid.uuid4().hex[:24],
+            "channel": state["config"]["channels"][args.participant], "handoff": None,
+            "thread_id": None, "model": None, "paths": [], "attempt_history": [],
+        }
+        if task["channel"] == "L3":
+            task["status"], task["attempt"] = "manual_pending", 1
+            prompt_data = manual_pending(root, state, task)
+    else:
+        require((not args.participant or args.participant == task["participant"])
+                and (not args.target or args.target == task["target"]),
+                "task participant and target cannot change")
+        require((task["stage"], task["round"]) == (state["stage"], state["round"])
+                and not task.get("skipped") and task["participant"] not in state["excluded"],
+                "task is outside the active stage or was excluded")
+        before = task["status"]
+        after = args.status
+        if after in {"running", "manual_pending"}:
+            require(before in {"pending", "failed"}, "only pending or failed tasks can be dispatched")
+            require(args.attempt is None and not args.artifact,
+                    "attempt is allocated at dispatch")
+            if after == "running":
+                require(task["channel"] != "L3", "L3 roster seats must use file handoff")
+                require(task["channel"] != "L2" or getattr(args, "from_l2", False),
+                        "use run-l2 for a pinned L2 seat")
+                require(args.decision in {None, "retry"}, "invalid retry decision")
+                last = task["attempt_history"][-1] if task["attempt_history"] else None
+                automatic = task["auto_attempts"] < 2 and (not last or last["dispatch"] != "manual_pending")
+                require(automatic or args.decision == "retry",
+                        "automatic retry unavailable; Judge must obtain user decision")
+                task["auto_attempts"] += 1
+            else:
+                require(args.decision in {None, "handoff"}
+                        and (before == "pending" or args.decision == "handoff"),
+                        "failed tasks need a user handoff decision")
+            task["attempt"] += 1
+            task["thread_id"] = args.thread_id
+            task["model"] = args.model
+            task["handoff"] = None
+            if after == "manual_pending":
+                prompt_data = manual_pending(root, state, task)
+        else:
+            require(after in {"completed", "failed"} and before in {"running", "manual_pending"},
+                    "invalid task transition")
+            require(args.attempt == task["attempt"], "missing or stale attempt number")
+            require(args.decision is None and bool(args.artifact) == (after == "completed"),
+                    "completion requires artifacts; failures cannot register them")
+            if args.thread_id:
+                task["thread_id"] = args.thread_id
+            if args.model:
+                task["model"] = args.model
+            if after == "completed":
+                require(before != "manual_pending" or getattr(args, "from_handoff", False),
+                        "receive and preserve the external reply with the handoff command")
+                record_task_outputs(root, state, task, args.artifact)
+            task["attempt_history"].append({
+                "attempt": task["attempt"], "dispatch": before, "status": after,
+                "thread_id": task["thread_id"], "model": task["model"],
+            })
+        task["status"] = after
+    commit(root, state, "task", task=task_id, status=task["status"], attempt=task["attempt"])
+    if prompt_data is not None:
+        publish_once(inside(root, task["handoff"]["prompt"]), prompt_data)
+    if not getattr(args, "quiet", False):
+        emit({"task": task_id, **task, "output_paths": output_paths(task) if task["attempt"] else {},
+              "artifacts": [state["paths"][label] for label in task["paths"]]})
+
+
+def exclude(root, state, args):
+    require(not state["closed"], "debate is closed")
+    require(bool(args.reason.strip()), "exclusion requires a reason")
+    remaining = effective(state)
+    require(args.participant in remaining and len(remaining) > 2,
+            "degraded continuation needs at least two effective participants")
+    current = [task for task in active_tasks(state) if task["participant"] == args.participant]
+    require(any(task["status"] == "failed" for task in current)
+            and not any(task["status"] == "running" for task in current),
+            "mark the failed attempt and stop running work before exclusion")
+    state["excluded"].append(args.participant)
+    state["exclusion_reasons"][args.participant] = args.reason.strip()
+    for task in active_tasks(state):
+        if task.get("target") == args.participant and task["status"] == "running":
+            raise ValueError("stop running reviews of the excluded proposal first")
+    for task in active_tasks(state):
+        if task in current or task.get("target") == args.participant:
+            task["skipped"] = True
+    commit(root, state, "exclude", participant=args.participant)
+    emit({"excluded": args.participant, "effective_count": len(remaining) - 1})
+
+
+def advance(root, state, args):
+    require(not state["closed"], "debate is closed")
+    stage = state["stage"]
+    gate = None
+    require(not args.confirm or stage == 0, "confirmation is for stage 0")
+    require(args.gate is None or stage == 4, "round decision is for stage 4")
+    require(not active_tasks(state), "resolve current stage tasks before advancing")
+    problems = verify_history(root, state)
+    require(not problems, f"historical artifact validation failed: {problems}")
+    if stage == 0:
+        require(args.confirm, "explicit user confirmation is required")
+        for binding in state["config"].get("l2", {}).values():
+            l2_entry(root, binding)
+        record = inspect_artifact(root, state, "brief.md", "generic")
+        register(state, "brief", record)
+        state["confirmed"] = True
+    elif stage in {1, 3}:
+        completed = {task["participant"] for task in current_tasks(state)
+                     if task["status"] == "completed"}
+        require(effective(state) == completed,
+                "all effective participants need a completed task")
+        if stage == 1:
+            state["round"] = 1
+    elif stage == 2:
+        participants = effective(state)
+        reviewers_needed = len(participants) - 1
+        if state["config"]["review_mode"] == "targeted":
+            reviewers_needed = min(reviewers_needed, 2)
+        for author in participants:
+            reviewers = {task["participant"] for task in current_tasks(state)
+                         if task["status"] == "completed" and task["target"] == author}
+            require(len(reviewers) >= reviewers_needed,
+                    f"insufficient completed reviews for {author}")
+        eligible = [(key, task) for key, task in state["tasks"].items()
+                    if (task["stage"], task["round"], task["status"]) == (2, state["round"], "completed")
+                    and task["participant"] in participants and task["target"] in participants]
+        for key, task in sorted(eligible, key=lambda item: item[1]["route"]):
+            index = len(state["review_assignments"]) + 1
+            state["review_assignments"][f"Review_{index:02d}"] = {
+                "round": state["round"], "assignment": task["route"], "task": key,
+                "reviewer": task["participant"], "author": task["target"],
+            }
+    elif stage == 4:
+        require(args.gate and args.reason.strip(), "record a round decision and its evidence")
+        has_room = state["round"] < state["config"]["max_rounds"]
+        require(args.gate != "continue" or has_room, "maximum rounds reached")
+        require(args.gate != "max-rounds" or not has_room, "maximum rounds not yet reached")
+        gate = {"round": state["round"], "decision": args.gate, "rationale": args.reason.strip()}
+        state["gates"].append(gate)
+        if args.gate == "continue":
+            state["round"] += 1
+            state["stage"] = 2
+    elif stage == 5:
+        record = inspect_artifact(root, state, "final/final.md", "final")
+        final = inside(root, record["path"]).read_text(encoding="utf-8-sig")
+        validate_final(final)
+        register(state, "final", record)
+        state["closed"] = True
+    if stage < 5 and not (stage == 4 and args.gate == "continue"):
+        state["stage"] += 1
+    details = {"previous_stage": stage}
+    if gate:
+        details["gate"] = gate
+    commit(root, state, "advance" if stage < 5 else "close", **details)
+    result = {"stage": state["stage"], "round": state["round"], "closed": state["closed"]}
+    if stage == 5:
+        from export_report import export
+        result["warnings"] = record["warnings"]
+        try:
+            result["exports"] = export(root, state)
+        except (OSError, ValueError) as error:
+            result["export_error"] = str(error)
+            result["export_retry"] = "export_report.py DEBATE"
+    emit(result)
+
+
+def l2_task_args(key, status, *, attempt=None, decision=None, entries=None, thread=None, quiet=False):
+    return argparse.Namespace(id=key, status=status, participant=None, target=None,
+                              attempt=attempt, decision=decision, thread_id=thread, model=None,
+                              artifact=entries or [], from_l2=True, quiet=quiet)
+
+
+def run_l2(root, args):
+    from probe_env import complete_l2
+
+    state_path = inside(root, "state.json")
+    with judge_lock(root, wait=5):
+        state = read_json(state_path)
+        task = state["tasks"].get(args.id)
+        require(state["confirmed"] and not state["closed"] and task and task["channel"] == "L2"
+                and task["status"] in {"pending", "failed"} and not task.get("skipped")
+                and (task["stage"], task["round"]) == (state["stage"], state["round"]),
+                "expected an active pending/failed L2 task in a confirmed debate")
+        require(task["auto_attempts"] < 2 or args.decision == "retry",
+                "automatic retry exhausted; obtain user decision first")
+        binding = state["config"].get("l2", {}).get(task["participant"])
+        entry = l2_entry(root, binding)
+        timeout = args.timeout if args.timeout is not None else binding.get("timeout", DEFAULT_L2_TIMEOUT)
+        require(1 <= timeout <= 900, "timeout must be 1–900 seconds")
+        attempt = task["attempt"] + 1
+        base = f"round_{task['round']:02d}"
+        stem = f"{task['route']}-a{attempt}"
+        source = f"{base}/l2_inputs/{stem}.md"
+        result_path = f"{base}/l2_results/{stem}.md"
+        packet = packet_text(root, state, task, l2=True)
+        publish_once(inside(root, source), packet)
+        register(state, stem + "-input", inspect_artifact(root, state, source, "generic"))
+        task["l2"] = {"requested_cli": binding["cli"], "requested_model": binding["model"],
+                      "attempt": attempt, "input": source, "timeout": timeout,
+                      "input_sha256": hashlib.sha256(packet).hexdigest()}
+        change_task(root, state, l2_task_args(args.id, "running", decision=args.decision, quiet=True))
+    failure = None
+    response = None
+    thread = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="coagents-l2-job-") as isolated:
+            response, thread = complete_l2(entry, binding["model"], source, packet, isolated, timeout)
+    except (OSError, ValueError) as error:
+        failure = str(error)
+    with judge_lock(root, wait=5):
+        state = read_json(state_path)
+        task = state["tasks"][args.id]
+        require(task["attempt"] == attempt and task["status"] == "running"
+                and not task.get("skipped") and task["participant"] in effective(state)
+                and (task["stage"], task["round"]) == (state["stage"], state["round"]),
+                "stale L2 result; current attempt has changed")
+        receipt = task["l2"]
+        try:
+            if failure is not None:
+                raise ValueError(failure)
+            data = response.encode("utf-8")
+            publish_once(inside(root, result_path), data)
+            receipt.update(stdout=result_path, stdout_sha256=hashlib.sha256(data).hexdigest())
+            entries = receive_outputs(root, state, task, data)
+            index = inspect_artifact(root, state, result_path, "generic")
+            register(state, stem + "-stdout", index)
+            return change_task(root, state, l2_task_args(args.id, "completed", attempt=attempt,
+                                                        entries=entries, thread=thread))
+        except (OSError, ValueError) as error:
+            state = read_json(state_path)
+            task = state["tasks"][args.id]
+            if task["status"] != "running":
+                raise
+            task["l2"] = {**receipt, "error": str(error)}
+            change_task(root, state, l2_task_args(args.id, "failed", attempt=attempt, quiet=True))
+            raise ValueError(str(error)) from error
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    setup = commands.add_parser("init")
+    setup.add_argument("--workspace", type=Path, default=Path.cwd())
+    setup.add_argument("--slug", required=True)
+    for command in ("configure", "prepare", "status", "validate", "mkdir", "task", "handoff",
+                    "exclude", "advance", "evidence", "run-l2"):
+        commands.add_parser(command).add_argument("debate", type=Path)
+    for roster in (setup, commands.choices["configure"]):
+        roster.add_argument("--participant", action="append", required=True)
+        roster.add_argument("--channel", action="append", default=[])
+        roster.add_argument("--display", action="append", default=[])
+        roster.add_argument("--model-source", action="append", default=[])
+        roster.add_argument("--l2", action="append", default=[], metavar="SEAT=CLI:MODEL")
+        roster.add_argument("--pure-judge", action="store_true")
+        roster.add_argument("--l2-timeout", action="append", default=[], metavar="SEAT=SECONDS",
+                            help=f"override the {DEFAULT_L2_TIMEOUT}s L2 default for a seat")
+        roster.add_argument("--max-rounds", type=int, default=1)
+        roster.add_argument("--review-mode", choices=("targeted", "all"), default="targeted")
+        roster.add_argument("--skill-policy", choices=("required", "auto", "off"), default="auto")
+        roster.add_argument("--skill", action="append", default=[])
+        roster.add_argument("--audit", action="store_true")
+    commands.choices["status"].add_argument("--audit", action="store_true")
+    commands.choices["handoff"].add_argument("id")
+    run = commands.choices["run-l2"]
+    run.add_argument("id")
+    run.add_argument("--timeout", type=int, help="override this attempt’s configured timeout")
+    run.add_argument("--decision", choices=("retry",))
+    evidence = commands.choices["evidence"]
+    evidence.add_argument("id")
+    evidence.add_argument("--source", required=True)
+    evidence.add_argument("--receipt", required=True)
+    evidence.add_argument("--mode", choices=("lookup", "measured"), required=True)
+    check = commands.choices["validate"]
+    check.add_argument("path", nargs="?")
+    check.add_argument("--kind", choices=KINDS, default="generic")
+    check.add_argument("--record")
+    commands.choices["mkdir"].add_argument("path")
+    task = commands.choices["task"]
+    task.add_argument("id")
+    task.add_argument("status", choices=STATES)
+    task.add_argument("--participant")
+    task.add_argument("--target")
+    task.add_argument("--attempt", type=int)
+    task.add_argument("--decision", choices=("retry", "handoff"))
+    task.add_argument("--thread-id")
+    task.add_argument("--model")
+    task.add_argument("--artifact", action="append", default=[])
+    commands.choices["exclude"].add_argument("participant")
+    commands.choices["exclude"].add_argument("--reason", required=True)
+    step = commands.choices["advance"]
+    step.add_argument("--confirm", action="store_true")
+    step.add_argument("--gate", choices=("continue", "max-rounds", "no-material-change", "experiment"))
+    step.add_argument("--reason", default="")
+    args = parser.parse_args()
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
+    try:
+        if args.command == "init":
+            return init(args)
+        root = debate_root(args.debate)
+        if args.command == "run-l2":
+            return run_l2(root, args)
+        handlers = {"configure": configure, "prepare": prepare, "status": status,
+                    "validate": validate, "mkdir": make_dir, "task": change_task,
+                    "handoff": consume_handoff, "exclude": exclude, "advance": advance,
+                    "evidence": record_evidence}
+        if (args.command == "prepare" or (args.command == "status" and not args.audit)
+                or (args.command == "validate" and not args.record)):
+            return handlers[args.command](root, read_json(inside(root, "state.json")), args)
+        with judge_lock(root):
+            return handlers[args.command](root, read_json(inside(root, "state.json")), args)
+    except (OSError, ValueError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

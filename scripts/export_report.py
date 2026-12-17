@@ -33,13 +33,15 @@ IMAGE_LINE = re.compile(r"^!\[([^\]]*)\]\(([^)\n]+)\)[ \t]*$")
 CAPTION_LINE = re.compile(r"^(?:\*|_)(?!\s)(.+?)(?<!\s)(?:\*|_)$")
 CALLOUT_TAG = re.compile(r"^\[!(KEY|CASE|WARN|CRITIQUE)\][ \t]*$", re.I)
 
+TAG_PATTERN = r"\[(?:已核实[^\]\n]*|预制凭证[^\]\n]*|自主检索[^\]\n]*|工具验算[^\]\n]*|未复核|待实证|设定值|典型情景推演|示意算例)\]"
+
 INLINE = re.compile(
     r"(?P<code>``[^`\n]+``|`[^`\n]+`)"
     r"|(?P<criticized>==!\S(?:[^\r\n]*?\S)?!==)"
     r"|(?P<link>\[([^\]\n]+)\]\(([^)\n]+)\))"
     r"|(?P<strong_b>\*\*(?:[^*\n]|\*(?!\*))+?\*\*|__[^_\n]+?__)"
     r"|(?P<italic>(?<![A-Za-z0-9_*])\*(?![\s*])[^*\n]+?(?<!\s)\*(?![A-Za-z0-9_*]))"
-    r"|(?P<tag>\[(?:已核实[^\]\n]*|预制凭证[^\]\n]*|待实证|设定值|典型情景推演|示意算例)\])"
+    rf"|(?P<tag>{TAG_PATTERN})"
 )
 
 # Common LaTeX symbol translations for clean readable rendering in archive & prose
@@ -304,12 +306,17 @@ def archive(root, state):
     summary = (f"{len(reviews)} 份盲审 · {critique_count} 条批评 · {sum(replies.values())} 条回应（"
                + "、".join(f"{stance} {replies[stance]}" for stance in STANCE) + "）")
     prefab_count = len((state.get("evidence_pack") or {}).get("ids") or [])
+    auto_tasks = len(state.get("research_receipts") or {})
+    ev_mode = (state.get("config") or {}).get("evidence_mode", "prefab" if prefab_count else "closed")
+    ev_mode_zh = {"autonomous": "自主联网", "prefab": "裁判预制", "closed": "纯闭卷"}.get(ev_mode, ev_mode)
+    extra_ev = []
     if prefab_count:
-        evidence = (f"本场登记 {len(state.get('evidence', {}))} 条核实凭证、{prefab_count} 条预制凭证。"
-                    " [已核实] 对应本场核实凭证，[预制凭证] 对应阶段 1 前冻结的共享只读证据，[待实证] 尚待实测，[设定值] 为拟定参数或门槛。")
-    else:
-        evidence = (f"本场登记 {len(state.get('evidence', {}))} 条核实凭证。"
-                    " [已核实] 对应本场凭证，[预制凭证] 对应裁判预制共享只读证据，[待实证] 尚待实测，[设定值] 为拟定参数或门槛。")
+        extra_ev.append(f"{prefab_count} 条预制凭证")
+    if auto_tasks:
+        extra_ev.append(f"{auto_tasks} 席次自主取证/验算记录")
+    extra_str = ("、" + "、".join(extra_ev)) if extra_ev else ""
+    evidence = (f"取证模式：{ev_mode_zh}；本场登记 {len(state.get('evidence', {}))} 条核实凭证{extra_str}。"
+                " [已核实] 为裁判核实凭证，[自主检索] / [工具验算] 为辩手自主检索与离线验算，[预制凭证] 为共享只读证据，[未复核] / [待实证] 尚待实测，[设定值] 为拟定参数或门槛。")
     models_summary = " · ".join(row[3] for row in roster)
     return {
         "root": root,
@@ -623,8 +630,10 @@ def html_inline(text, source, anchors, *, clean_latex=False, strip_code_ticks=Fa
             elif kind == "tag":
                 cls = ("badge-verified" if value.startswith("[已核实") else
                        "badge-prefab" if value.startswith("[预制凭证") else
+                       "badge-auto-search" if value.startswith("[自主检索") else
+                       "badge-tool-calc" if value.startswith("[工具验算") else
                        "badge-scenario" if value in {"[典型情景推演]", "[示意算例]"} else
-                       "badge-pending" if value == "[待实证]" else "badge-meta")
+                       "badge-pending" if value in {"[待实证]", "[未复核]"} else "badge-meta")
                 parts.append(f'<span class="badge {cls}">{escape(value)}</span>')
             elif kind == "strong":
                 parts.append(f"<strong>{html_inline(value, source, anchors, clean_latex=clean_latex)}</strong>")
@@ -636,12 +645,12 @@ def html_inline(text, source, anchors, *, clean_latex=False, strip_code_ticks=Fa
                 inner = value.replace(STAR_TOKEN, "*")
                 if strip_code_ticks:
                     # Render inner tag badges or clean text without raw backtick box in headings
-                    if re.fullmatch(r"\[(?:已核实[^\]\n]*|预制凭证[^\]\n]*|待实证|设定值|典型情景推演|示意算例)\]", inner):
+                    if re.fullmatch(TAG_PATTERN, inner):
                         parts.append(html_inline(inner, source, anchors, clean_latex=clean_latex))
                     else:
                         parts.append(escape(inner))
                 else:
-                    if re.fullmatch(r"\[(?:已核实[^\]\n]*|预制凭证[^\]\n]*|待实证|设定值|典型情景推演|示意算例)\]", inner):
+                    if re.fullmatch(TAG_PATTERN, inner):
                         parts.append(html_inline(inner, source, anchors, clean_latex=clean_latex))
                     else:
                         parts.append(f"<code>{escape(inner)}</code>")
@@ -798,6 +807,8 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#F1F5F9;border:1px so
 .badge{display:inline-block;font-size:11.5px;font-weight:600;padding:1px 6px;border-radius:999px;vertical-align:1px;margin:0 2px;white-space:nowrap}
 .badge-verified{background:#E6F4EE;color:#166534;border:1px solid #BBF7D0}
 .badge-prefab{background:#E6F4F6;color:#0F5F6E;border:1px solid #B6DCE3}
+.badge-auto-search{background:#EFF6FF;color:#1D4ED8;border:1px solid #BFDBFE}
+.badge-tool-calc{background:#F5F3FF;color:#6D28D9;border:1px solid #DDD6FE}
 .badge-scenario{background:#FEF3C7;color:#92400E;border:1px solid #FDE68A}
 .badge-pending{background:#FFF4E0;color:#9A5B13;border:1px solid #F7D8A0}
 .badge-meta{background:#F1F5F9;color:#475569;border:1px solid #CBD5E1}
@@ -1204,7 +1215,7 @@ def render_docx(data):
                     continue
                 if kind == "code":
                     inner = value.replace(STAR_TOKEN, "*").strip("`")
-                    if re.fullmatch(r"\[(?:已核实[^\]\n]*|预制凭证[^\]\n]*|待实证|设定值|典型情景推演|示意算例)\]", inner):
+                    if re.fullmatch(TAG_PATTERN, inner):
                         add_inline(
                             paragraph, inner,
                             default_color=default_color, default_size=default_size,
@@ -1244,6 +1255,10 @@ def render_docx(data):
                         run.font.color.rgb = RGBColor.from_string("166534")
                     elif display.startswith("[预制凭证"):
                         run.font.color.rgb = RGBColor.from_string("0F5F6E")
+                    elif display.startswith("[自主检索"):
+                        run.font.color.rgb = RGBColor.from_string("1D4ED8")
+                    elif display.startswith("[工具验算"):
+                        run.font.color.rgb = RGBColor.from_string("6D28D9")
                     elif display in {"[典型情景推演]", "[示意算例]"}:
                         run.font.color.rgb = RGBColor.from_string(AMBER_DARK)
                     else:

@@ -23,6 +23,14 @@ KINDS = ("report", "review", "response", "final", "generic")
 CHANNELS = ("L1", "L2", "L3")
 DEFAULT_SOURCE = "宿主默认模型"
 DEFAULT_L2_TIMEOUT = 600
+EVIDENCE_MODES = ("autonomous", "prefab", "closed")
+EVIDENCE_MODE_LABELS = {
+    "autonomous": "自主联网",
+    "prefab": "裁判预制",
+    "closed": "纯闭卷",
+}
+DEFAULT_MAX_TOOL_CALLS = 4
+DEFAULT_TOOL_TIMEOUT = 20
 MAX_CRITIQUES_PER_REVIEW = 6
 RECOMMENDED_MIN_CRITIQUES = 3
 STAGE_TEMPLATES = {
@@ -41,6 +49,8 @@ MEASURE = re.compile(
     re.I)
 RECEIPT = re.compile(r"\[已核实:([A-Za-z0-9_-]+)\]")
 PREFAB_RECEIPT = re.compile(r"\[预制凭证:(PE\d{2,})\]")
+AUTO_SEARCH_RECEIPT = re.compile(r"\[自主检索:(S\d{2,})\]")
+TOOL_CALC_RECEIPT = re.compile(r"\[工具验算:(T\d{2,})\]")
 STATIC_SKILL_AUDIT_LINE = re.compile(
     r"^[ \t]*(?:>[ \t]*)?(?:[-*][ \t]+)?(?:\*\*|__)?本轮采纳静态[ \t]*Skill(?:\*\*|__)?[ \t]*[：:][^\n]*",
     re.I | re.M)
@@ -243,12 +253,19 @@ def roster_config(args):
             "each authorized Skill must point to an existing SKILL.md")
     require(not (args.skill_policy == "off" and skill_paths), "off policy accepts no Skill paths")
     require(args.skill_policy != "required" or skill_paths, "required policy needs a Skill path")
+    evidence_mode = getattr(args, "evidence_mode", "autonomous")
+    require(evidence_mode in EVIDENCE_MODES, "evidence-mode must be autonomous, prefab, or closed")
+    max_tool_calls = getattr(args, "max_tool_calls", DEFAULT_MAX_TOOL_CALLS)
+    require(1 <= max_tool_calls <= 8, "max-tool-calls must be 1–8")
+    tool_timeout = getattr(args, "tool_timeout", DEFAULT_TOOL_TIMEOUT)
+    require(5 <= tool_timeout <= 60, "tool-timeout must be 5–60 seconds")
     return {
         "participants": participants, "max_rounds": args.max_rounds, "review_mode": args.review_mode,
         "skill_policy": args.skill_policy, "skills": skill_paths, "audit": args.audit,
         "channels": {key: channels.get(key, "L1") for key in participants},
         "display": {key: displays.get(key, key) for key in participants},
         "model_sources": sources, "pure_judge": args.pure_judge, "l2": l2,
+        "evidence_mode": evidence_mode, "max_tool_calls": max_tool_calls, "tool_timeout": tool_timeout,
     }
 
 
@@ -278,6 +295,7 @@ def init(args):
         "review_assignments": {}, "evidence": {},
         "evidence_pack": None, "evidence_pack_sha256": None,
         "static_skills": None, "static_skills_sha256": None,
+        "research_receipts": {},
     }
     publish_json(root / "state.json", state)
     append_event(root, {"revision": 0, "at": created, "event": "init", "stage": 0, "round": 0})
@@ -340,7 +358,10 @@ def prepare(root, state, _args):
     brief = inside(root, "brief.md").as_posix()
     print(f"\n[查看中立任务书 brief.md](<{brief}>)")
     pack_info = state.get("evidence_pack")
-    pack_label = (f"已冻结（{len(pack_info.get('ids', []))} 条）" if pack_info else "关闭")
+    ev_mode = config.get("evidence_mode", "prefab" if pack_info else "closed")
+    ev_label = EVIDENCE_MODE_LABELS.get(ev_mode, "自主联网")
+    if ev_mode == "prefab" and pack_info:
+        ev_label = f"裁判预制（已冻结 {len(pack_info.get('ids', []))} 条）"
     static_info = state.get("static_skills")
     if static_info and static_info.get("cards"):
         names = [card["name"] for card in static_info["cards"]]
@@ -364,8 +385,21 @@ def prepare(root, state, _args):
             source = config["model_sources"].get(key, "外部宿主")
             print(f"{index}. L3: {source}")
     print(f"轮数: {config['max_rounds']} | 模式: {mode_label}")
-    print(f"证据包: {pack_label} | 静态 Skill: {skill_label}")
+    print(f"取证模式: {ev_label} | Skill: {skill_label}")
     print("```")
+    print("\n> 取证模式可选：`自主联网`（默认：阶段 1/3 辩手独立检索与离线验算、阶段 2 盲审禁外网）/ `裁判预制` / `纯闭卷`。")
+    if ev_mode == "autonomous":
+        from probe_env import cli_research_capability
+        route_notes = []
+        for index, key in enumerate(keys, 1):
+            if config["channels"][key] == "L2":
+                cli_name = config["l2"][key]["cli"]
+                cap = cli_research_capability(cli_name)
+                route_notes.append(f"席位 {index}({cli_name})→{cap['label']}")
+            else:
+                route_notes.append(f"席位 {index}({config['channels'][key]})→代理点菜代跑")
+        if route_notes:
+            print(f"> 安全路由：{' ｜ '.join(route_notes)}（0 扫盘隔离，单席上限 {config.get('max_tool_calls', DEFAULT_MAX_TOOL_CALLS)} 次调用）。")
     if skill_label == "none":
         try:
             from probe_env import DEFAULT_SKILLS, cache_paths, format_static_skills_preview, read_cache
@@ -395,9 +429,26 @@ def record_evidence(root, state, args):
     emit(state["evidence"][args.id])
 
 
-def evidence_warnings(body, evidence, evidence_pack=None):
+def _collect_research_receipt_summary(state):
+    search_ids = set()
+    calc_ids = set()
+    native_web_calls = 0
+    for rec in (state.get("research_receipts") or {}).values():
+        if not isinstance(rec, dict):
+            continue
+        search_ids.update(rec.get("search_ids") or [])
+        calc_ids.update(rec.get("calc_ids") or [])
+        native_web_calls += int(rec.get("native_web_calls") or 0)
+    return {"search_ids": search_ids, "calc_ids": calc_ids, "native_web_calls": native_web_calls}
+
+
+def evidence_warnings(body, evidence, evidence_pack=None, research_receipts=None):
     warnings = []
     prefab_ids = set((evidence_pack or {}).get("ids") or [])
+    res = research_receipts or {}
+    valid_search_ids = set(res.get("search_ids") or [])
+    valid_calc_ids = set(res.get("calc_ids") or [])
+    native_web_calls = int(res.get("native_web_calls") or 0)
     for line_no, line in enumerate(body.splitlines(), 1):
         cited_prefab = PREFAB_RECEIPT.findall(line)
         valid_prefab = False
@@ -406,7 +457,21 @@ def evidence_warnings(body, evidence, evidence_pack=None):
                 valid_prefab = True
             else:
                 warnings.append(f"line {line_no}: unknown pre-built evidence ID: {pe_id}")
-        if "[待实证]" in line or valid_prefab:
+        cited_auto = AUTO_SEARCH_RECEIPT.findall(line)
+        valid_auto = False
+        for s_id in cited_auto:
+            if s_id in valid_search_ids or native_web_calls > 0:
+                valid_auto = True
+            else:
+                warnings.append(f"line {line_no}: unverified or fabricated autonomous search receipt: {s_id}")
+        cited_calc = TOOL_CALC_RECEIPT.findall(line)
+        valid_calc = False
+        for t_id in cited_calc:
+            if t_id in valid_calc_ids:
+                valid_calc = True
+            else:
+                warnings.append(f"line {line_no}: unverified or fabricated tool calc receipt: {t_id}")
+        if "[待实证]" in line or "[未复核]" in line or valid_prefab or valid_auto or valid_calc:
             continue
         proofs = [evidence[key] for key in RECEIPT.findall(line) if key in evidence]
         for citation in CITATION.findall(line):
@@ -467,7 +532,8 @@ def inspect_artifact(root, state, relative, kind):
                 "report" if len(parts) > 2 and parts[1] in {"raw_reports", "revisions", "proposals"} else
                 "review" if len(parts) > 2 and parts[1] in {"raw_reviews", "reviews_blind"} else
                 "response" if len(parts) > 2 and parts[1] == "responses" else kind)
-    warnings = (evidence_warnings(body, state["evidence"], state.get("evidence_pack"))
+    warnings = (evidence_warnings(body, state["evidence"], state.get("evidence_pack"),
+                                  _collect_research_receipt_summary(state))
                 if kind in {"report", "review", "final"} else [])
     return {"path": relative, "sha256": digest, "bytes": len(data), "units": units,
             "kind": kind, "warnings": warnings + (prior.get("format_warnings", []) if prior else [])}
@@ -1023,7 +1089,53 @@ def packet_paths(task):
     return {"prompt": base + "_prompt.md", "reply": base + "_reply.md"}
 
 
-def packet_text(root, state, task, *, l2=False):
+def _autonomous_research_section(state, stage, *, seat_web_mode="off", allow_proxy_request=False):
+    ev_mode = state["config"].get("evidence_mode", "closed")
+    if ev_mode != "autonomous":
+        return []
+    max_calls = state["config"].get("max_tool_calls", DEFAULT_MAX_TOOL_CALLS)
+    if stage == 2:
+        if not allow_proxy_request:
+            return []
+        body = (
+            "本场处于**阶段 2 双盲评审**：为防止对手匿名稿内容泄露至外部搜索引擎，**严禁发起对外联网检索**。\n"
+            f"若你需要对提案中的公式、量纲或统计口径做离线 Python 验算（或核对提案中已给出的公开 URL），可在首次回复中输出一个 `<!-- COAGENTS:TOOL_REQUEST -->` JSON 块（最多 {max_calls} 项，`type` 仅限 `python_calc` 或已出现在提案中的 `web_fetch`），等待 CoAgents 代跑后私密回填；如无需工具，请直接输出正式评审稿。\n"
+            "引用离线验算结果须在同一行标注 `[工具验算:T0X]` 并写明计算摘要；严禁编造未执行的验算编号。"
+        )
+        return [("阶段 2 盲审安全边界（禁外网检索，仅限可选离线验算）", body)]
+    if seat_web_mode == "native_web":
+        body = (
+            f"本席已启用**受限原生联网模式**（0 本地文件/Shell 权限，单轮上限约 {max_calls} 次检索）。\n"
+            "1. 你可以自主检索公开文献、标准与行业一手资料；通过自主检索获得的事实/数据，**必须在同一行标注 `[自主检索:S01]`（顺序递增）并附精确 URL 与简要摘录**。\n"
+            "2. 若你还需执行**断网 Python 数值验算**或查阅安全只读 Skill 卡片，可在首次回复中仅输出一个 `<!-- COAGENTS:TOOL_REQUEST -->` JSON 块（`{\"requests\": [{\"type\": \"python_calc\", \"purpose\": \"...\", \"code\": \"...\"}]}`），CoAgents 将在隔离环境代跑并私密回填；否则请直接输出完整正式稿件。\n"
+            "3. 严禁编造未查证的 URL、文献编号或 `[自主检索:S0X]` / `[工具验算:T0X]` 徽章，所有关键出处将在阶段 5 由裁判复核。"
+        )
+        return [("自主联网取证与可核查引用规范（受限原生联网）", body)]
+    if allow_proxy_request:
+        body = (
+            f"本席采用**代理点菜代跑模式**（纯文本 0 本地工具，物理隔离 0 扫盘）。如需自主检索公开资料、抓取公开网页、跑断网 Python 验算或调用安全只读 Skill，请在本次回复中**仅输出如下结构化请求块**（最多 {max_calls} 项），CoAgents 将统一代跑并只向你本席私密回填结果，随后进入正式成稿：\n\n"
+            "```markdown\n"
+            "<!-- COAGENTS:TOOL_REQUEST -->\n"
+            "```json\n"
+            "{\n"
+            '  "requests": [\n'
+            '    {"type": "web_search", "query": "检索关键词", "max_results": 3},\n'
+            '    {"type": "web_fetch", "url": "https://example.org/doc"},\n'
+            '    {"type": "python_calc", "purpose": "验算目的", "code": "import math\\nprint(round(math.log2(1000), 4))"},\n'
+            '    {"type": "skill_lookup", "skill": "安全只读Skill名"}\n'
+            "  ]\n"
+            "}\n"
+            "```\n"
+            "<!-- /COAGENTS:TOOL_REQUEST -->\n"
+            "```\n\n"
+            "如无需额外检索或验算，请直接输出完整正式稿件。凡引用代跑结果，须在同一行标注 `[自主检索:S0X]`（附精确 URL）或 `[工具验算:T0X]`（附计算摘要），严禁伪造未查证编号。"
+        )
+        return [("自主联网取证与工具点菜规范（代理点菜代跑）", body)]
+    return []
+
+
+def packet_text(root, state, task, *, l2=False, extra_sections=None,
+                seat_web_mode="off", allow_proxy_request=False):
     destination = None if l2 else task["handoff"]["reply"]
     stage = task["stage"]
     participant = task["participant"]
@@ -1071,13 +1183,22 @@ def packet_text(root, state, task, *, l2=False):
         require(len(inputs) > 1, "publish all anonymous feedback before creating the revision packet")
         inputs.extend(frozen_evidence_pack_sections(root, state))
         inputs.extend(frozen_static_skills_sections(root, state))
+    if not extra_sections:
+        inputs.extend(_autonomous_research_section(
+            state, stage, seat_web_mode=seat_web_mode, allow_proxy_request=allow_proxy_request
+        ))
+    else:
+        inputs.extend(extra_sections)
     text = [
         "# CoAgents 独立任务",
         instruction,
         "请只返回指定的 UTF-8 Markdown 全文。正文和文件不得包含可识别的身份、模型或宿主名称。",
     ]
     if l2:
-        text.append("完整输入由 Judge 通过标准输入提供。请勿调用工具或写盘，仅通过标准输出返回。")
+        if seat_web_mode == "native_web":
+            text.append("完整输入由 Judge 通过标准输入提供。仅可使用本会话放行的受限联网检索，严禁读/写本地文件，仅通过标准输出返回。")
+        else:
+            text.append("完整输入由 Judge 通过标准输入提供。请勿调用本地工具或写盘，仅通过标准输出返回。")
     else:
         text.extend(("把外部模型回复原样存到下列路径后，回原对话回复“继续”。", destination))
     text.append("## 稿件格式\n\n" + rules)
@@ -1374,8 +1495,18 @@ def l2_task_args(key, status, *, attempt=None, decision=None, entries=None, thre
                               artifact=entries or [], from_l2=True, quiet=quiet)
 
 
+def _proposal_urls_for_stage2(root, state, task):
+    if task["stage"] != 2:
+        return []
+    alias = proposal_for(root, task["target"])
+    rel = f"round_{task['round']:02d}/proposals/{alias}.md"
+    body = published_text(root, state, rel)
+    return [m.rstrip(".,;:!?，。；：！？）】") for m in re.findall(r"https?://[^\s<>\"')\]，。；：！？、）】」』]+", body)]
+
+
 def run_l2(root, args):
-    from probe_env import complete_l2
+    from probe_env import SecurityViolationError, cli_research_capability, complete_l2_with_audit
+    from research_proxy import execute_tool_requests, format_private_dossier, parse_tool_request
 
     state_path = inside(root, "state.json")
     with judge_lock(root, wait=5):
@@ -1391,26 +1522,103 @@ def run_l2(root, args):
         entry = l2_entry(root, binding)
         timeout = args.timeout if args.timeout is not None else binding.get("timeout", DEFAULT_L2_TIMEOUT)
         require(1 <= timeout <= 900, "timeout must be 1–900 seconds")
+        ev_mode = state["config"].get("evidence_mode", "closed")
+        max_tool_calls = state["config"].get("max_tool_calls", DEFAULT_MAX_TOOL_CALLS)
+        tool_timeout = state["config"].get("tool_timeout", DEFAULT_TOOL_TIMEOUT)
+        cap = cli_research_capability(binding["cli"])
+        if ev_mode == "autonomous" and task["stage"] in {1, 3}:
+            seat_web_mode = "native_web" if cap["mode"] == "native_web" else "off"
+            proxy_allowed = True
+        elif ev_mode == "autonomous" and task["stage"] == 2:
+            seat_web_mode = "off"
+            proxy_allowed = True
+        else:
+            seat_web_mode = "off"
+            proxy_allowed = False
+        stage2_urls = _proposal_urls_for_stage2(root, state, task) if task["stage"] == 2 else []
         attempt = task["attempt"] + 1
         base = f"round_{task['round']:02d}"
         stem = f"{task['route']}-a{attempt}"
         source = f"{base}/l2_inputs/{stem}.md"
         result_path = f"{base}/l2_results/{stem}.md"
-        packet = packet_text(root, state, task, l2=True)
+        packet = packet_text(root, state, task, l2=True,
+                             seat_web_mode=seat_web_mode, allow_proxy_request=proxy_allowed)
         publish_once(inside(root, source), packet)
         register(state, stem + "-input", inspect_artifact(root, state, source, "generic"))
         task["l2"] = {"requested_cli": binding["cli"], "requested_model": binding["model"],
                       "attempt": attempt, "input": source, "timeout": timeout,
-                      "input_sha256": hashlib.sha256(packet).hexdigest()}
+                      "input_sha256": hashlib.sha256(packet).hexdigest(),
+                      "research_mode": seat_web_mode if seat_web_mode == "native_web" else (
+                          "proxy_request" if proxy_allowed else "off")}
+        task_stage = task["stage"]
+        task_round = task["round"]
         change_task(root, state, l2_task_args(args.id, "running", decision=args.decision, quiet=True))
+
     failure = None
     response = None
     thread = None
+    research_audit = {
+        "task_id": args.id,
+        "stage": task_stage,
+        "round": task_round,
+        "cli": binding["cli"],
+        "model": binding["model"],
+        "mode": seat_web_mode if seat_web_mode == "native_web" else ("proxy_request" if proxy_allowed else "off"),
+        "native_tool_calls": [],
+        "proxy_receipts": [],
+        "degraded": False,
+        "degrade_reasons": [],
+    }
     try:
         with tempfile.TemporaryDirectory(prefix="coagents-l2-job-") as isolated:
-            response, thread = complete_l2(entry, binding["model"], source, packet, isolated, timeout)
+            try:
+                response, thread, audit_meta = complete_l2_with_audit(
+                    entry, binding["model"], source, packet, isolated, timeout,
+                    web_mode=seat_web_mode, max_web_turns=max_tool_calls + 2,
+                )
+                research_audit["native_tool_calls"] = audit_meta.get("tool_calls", [])
+            except SecurityViolationError:
+                raise
+            except (OSError, ValueError) as first_err:
+                if seat_web_mode == "native_web":
+                    research_audit["degraded"] = True
+                    research_audit["degrade_reasons"].append(f"native_web failed ({first_err}); degraded to pure-text")
+                    response, thread, _ = complete_l2_with_audit(
+                        entry, binding["model"], source, packet, isolated, timeout, web_mode="off",
+                    )
+                else:
+                    raise
+
+            # Optional two-pass proxy execution if debater emitted a structured TOOL_REQUEST block.
+            if proxy_allowed and response:
+                reqs = parse_tool_request(response)
+                if reqs:
+                    proxy_receipts, degraded_cnt = execute_tool_requests(
+                        reqs,
+                        stage=task_stage,
+                        max_calls=max_tool_calls,
+                        tool_timeout=tool_timeout,
+                        allowed_stage2_urls=stage2_urls,
+                    )
+                    research_audit["proxy_receipts"] = proxy_receipts
+                    if degraded_cnt:
+                        research_audit["degraded"] = True
+                        research_audit["degrade_reasons"].append(f"{degraded_cnt} proxy tool call(s) degraded/blocked")
+                    dossier = format_private_dossier(proxy_receipts)
+                    with judge_lock(root, wait=5):
+                        cur_state = read_json(state_path)
+                        cur_task = cur_state["tasks"][args.id]
+                        pass2_packet = packet_text(
+                            root, cur_state, cur_task, l2=True,
+                            extra_sections=[("本席私密自主取证与验算结果（请直接输出完整正式稿件，勿再输出 TOOL_REQUEST）", dossier)],
+                            seat_web_mode="off", allow_proxy_request=False,
+                        )
+                    response, thread, _ = complete_l2_with_audit(
+                        entry, binding["model"], source + ".pass2", pass2_packet, isolated, timeout, web_mode="off",
+                    )
     except (OSError, ValueError) as error:
         failure = str(error)
+
     with judge_lock(root, wait=5):
         state = read_json(state_path)
         task = state["tasks"][args.id]
@@ -1419,6 +1627,47 @@ def run_l2(root, args):
                 and (task["stage"], task["round"]) == (state["stage"], state["round"]),
                 "stale L2 result; current attempt has changed")
         receipt = task["l2"]
+        # Persist private research audit log whenever autonomous mode ran or degraded.
+        if (research_audit["native_tool_calls"] or research_audit["proxy_receipts"]
+                or research_audit["degraded"]):
+            audit_rel = f"private/research/round_{task_round:02d}_{stem}.json"
+            audit_path = inside(root, audit_rel)
+            audit_path.parent.mkdir(parents=True, exist_ok=True)
+            publish_json(audit_path, research_audit, replace=True)
+            search_ids = [r["id"] for r in research_audit["proxy_receipts"]
+                          if r.get("status") == "ok" and r.get("type") in {"web_search", "web_fetch"}]
+            calc_ids = [r["id"] for r in research_audit["proxy_receipts"]
+                        if r.get("status") == "ok" and r.get("type") == "python_calc"]
+            urls = []
+            for r in research_audit["proxy_receipts"]:
+                if r.get("status") == "ok":
+                    if r.get("url"):
+                        urls.append(r["url"])
+                    urls.extend(r.get("urls") or [])
+            for tc in research_audit["native_tool_calls"]:
+                if tc.get("url"):
+                    urls.append(tc["url"])
+                urls.extend(tc.get("refs") or [])
+            summary = {
+                "audit_path": audit_rel,
+                "mode": research_audit["mode"],
+                "native_web_calls": len(research_audit["native_tool_calls"]),
+                "proxy_calls": len(research_audit["proxy_receipts"]),
+                "search_ids": search_ids,
+                "calc_ids": calc_ids,
+                "urls": list(dict.fromkeys(urls))[:24],
+                "degraded": research_audit["degraded"],
+                "degrade_reasons": research_audit["degrade_reasons"],
+            }
+            state.setdefault("research_receipts", {})[args.id] = summary
+            receipt["research"] = summary
+            if research_audit["degraded"]:
+                append_event(root, {
+                    "revision": state["revision"], "at": now(),
+                    "event": "research_degraded", "stage": state["stage"],
+                    "round": state["round"], "task": args.id,
+                    "reasons": research_audit["degrade_reasons"],
+                })
         try:
             if failure is not None:
                 raise ValueError(failure)
@@ -1440,6 +1689,45 @@ def run_l2(root, args):
             raise ValueError(str(error)) from error
 
 
+def verify_citations(root, state, _args):
+    """Stage 5 Judge helper: cross-check all [自主检索:S0X] / [工具验算:T0X] badges against private research receipts."""
+    receipt_summary = _collect_research_receipt_summary(state)
+    verified_sources = {ev["source"].casefold(): eid for eid, ev in state.get("evidence", {}).items()}
+    cited_items = []
+    unbacked = []
+    for label, entry in sorted(state.get("paths", {}).items()):
+        if entry.get("kind") not in {"report", "review"}:
+            continue
+        body = inside(root, entry["path"]).read_text(encoding="utf-8-sig")
+        for line_no, line in enumerate(body.splitlines(), 1):
+            for sid in AUTO_SEARCH_RECEIPT.findall(line):
+                backed = (sid in receipt_summary["search_ids"]) or (receipt_summary["native_web_calls"] > 0)
+                urls = [u.rstrip(".,;:!?，。；：！？）】") for u in re.findall(r"https?://[^\s<>\"')\]，。；：！？、）】」』]+", line)]
+                judge_ids = [verified_sources[u.casefold()] for u in urls if u.casefold() in verified_sources]
+                item = {
+                    "artifact": entry["path"], "line": line_no, "badge": f"[自主检索:{sid}]",
+                    "backed_by_receipt": backed, "urls": urls, "judge_verified_ids": judge_ids,
+                    "snippet": line.strip()[:180],
+                }
+                (cited_items if backed else unbacked).append(item)
+            for tid in TOOL_CALC_RECEIPT.findall(line):
+                backed = tid in receipt_summary["calc_ids"]
+                item = {
+                    "artifact": entry["path"], "line": line_no, "badge": f"[工具验算:{tid}]",
+                    "backed_by_receipt": backed, "snippet": line.strip()[:180],
+                }
+                (cited_items if backed else unbacked).append(item)
+    emit({
+        "evidence_mode": state["config"].get("evidence_mode", "closed"),
+        "recorded_tasks": len(state.get("research_receipts") or {}),
+        "native_web_calls_total": receipt_summary["native_web_calls"],
+        "proxy_search_ids": sorted(receipt_summary["search_ids"]),
+        "proxy_calc_ids": sorted(receipt_summary["calc_ids"]),
+        "backed_citations": cited_items,
+        "unbacked_or_fabricated": unbacked,
+    })
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1448,7 +1736,7 @@ def main():
     setup.add_argument("--slug", required=True)
     for command in ("configure", "prepare", "status", "validate", "mkdir", "task", "handoff",
                     "exclude", "advance", "evidence", "run-l2",
-                    "register-evidence-pack", "register-static-skills"):
+                    "register-evidence-pack", "register-static-skills", "verify-citations"):
         commands.add_parser(command).add_argument("debate", type=Path)
     for roster in (setup, commands.choices["configure"]):
         roster.add_argument("--participant", action="append", required=True)
@@ -1463,6 +1751,12 @@ def main():
         roster.add_argument("--review-mode", choices=("targeted", "all"), default="targeted")
         roster.add_argument("--skill-policy", choices=("required", "auto", "off"), default="auto")
         roster.add_argument("--skill", action="append", default=[])
+        roster.add_argument("--evidence-mode", choices=EVIDENCE_MODES, default="autonomous",
+                            help="autonomous (自主联网), prefab (裁判预制), or closed (纯闭卷)")
+        roster.add_argument("--max-tool-calls", type=int, default=DEFAULT_MAX_TOOL_CALLS,
+                            help="per-seat per-round autonomous research/tool cap (1–8)")
+        roster.add_argument("--tool-timeout", type=int, default=DEFAULT_TOOL_TIMEOUT,
+                            help="per-tool hard timeout in seconds (5–60)")
         roster.add_argument("--audit", action="store_true")
     commands.choices["status"].add_argument("--audit", action="store_true")
     commands.choices["handoff"].add_argument("id")
@@ -1522,8 +1816,9 @@ def main():
                     "handoff": consume_handoff, "exclude": exclude, "advance": advance,
                     "evidence": record_evidence,
                     "register-evidence-pack": register_evidence_pack,
-                    "register-static-skills": register_static_skills}
-        if (args.command == "prepare" or (args.command == "status" and not args.audit)
+                    "register-static-skills": register_static_skills,
+                    "verify-citations": verify_citations}
+        if (args.command in {"prepare", "verify-citations"} or (args.command == "status" and not args.audit)
                 or (args.command == "validate" and not args.record)):
             return handlers[args.command](root, read_json(inside(root, "state.json")), args)
         with judge_lock(root):

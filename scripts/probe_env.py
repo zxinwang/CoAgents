@@ -365,9 +365,15 @@ def cli_env(origin):
 
 
 def invoke(entry, args, cwd, timeout, payload=None):
-    stdin = {"input": payload} if payload is not None else {"stdin": subprocess.DEVNULL}
-    return subprocess.run([*entry["launch"], *args], cwd=cwd, env=cli_env(entry["origin"]),
-                          capture_output=True, timeout=timeout, check=False, **stdin)
+    from research_proxy import run_process_tree
+
+    return run_process_tree(
+        [*entry["launch"], *args],
+        cwd=cwd,
+        env=cli_env(entry["origin"]),
+        timeout=timeout,
+        payload=payload,
+    )
 
 
 def model_slug(value):
@@ -565,16 +571,69 @@ def probe_cli(name, workspace):
     return entry
 
 
-def command_options(name, model, *, smoke=False):
+CLI_RESEARCH_CAPABILITIES = {
+    "codebuddy": {
+        "mode": "native_web",
+        "sandbox": "tools_allowlist_web_only",
+        "label": "受限原生联网",
+        "desc": "仅放行 WebSearch/WebFetch，显式禁用 Read/Bash/PowerShell/Edit/Glob/Grep 与 MCP",
+    },
+    "codex": {
+        "mode": "native_web",
+        "sandbox": "no_shell_read_only",
+        "label": "受限原生联网",
+        "desc": "启用 --search，显式禁用 shell_tool/unified_exec/view_image/apps/browser_use/computer_use 与 MCP",
+    },
+    "agy": {
+        "mode": "proxy_request",
+        "sandbox": "zero_tool_proxy",
+        "label": "代理点菜代跑",
+        "desc": "纯文本 0 原生工具，由 CoAgents 中央代理代跑联网检索与离线验算",
+    },
+}
+
+CODEBUDDY_DISALLOWED_TOOLS = (
+    "Agent,Read,Write,Edit,Bash,PowerShell,Glob,Grep,MultiEdit,NotebookEdit,LS,Task"
+)
+CODEX_DISABLED_FEATURES = (
+    "shell_tool", "unified_exec", "view_image", "apps", "browser_use", "computer_use",
+)
+
+
+def cli_research_capability(name):
+    return dict(CLI_RESEARCH_CAPABILITIES.get(name, {
+        "mode": "proxy_request",
+        "sandbox": "zero_tool_proxy",
+        "label": "代理点菜代跑",
+        "desc": "纯文本 0 原生工具，由 CoAgents 中央代理代跑",
+    }))
+
+
+def command_options(name, model, *, smoke=False, web_mode="off", max_web_turns=6):
     require(name in L2_CLIS and model_slug(model), "explicit codex/agy/codebuddy model slug required")
+    require(web_mode in {"off", "native_web"}, f"unsupported web_mode: {web_mode}")
+    disable_flags = []
+    for feat in CODEX_DISABLED_FEATURES:
+        disable_flags.extend(["--disable", feat])
     if name == "codex":
-        return ["-a", "never", "exec", "--ignore-user-config", "--ignore-rules",
+        prefix = ["--search"] if web_mode == "native_web" else []
+        extra = ["--json"] if web_mode == "native_web" else ["--color", "never"]
+        return [*prefix, "-a", "never", "exec", *disable_flags,
+                "--ignore-user-config", "--ignore-rules",
                 "-c", "mcp_servers={}", "--skip-git-repo-check", "--ephemeral",
-                "--sandbox", "read-only", "--color", "never", "-m", model]
+                "--sandbox", "read-only", *extra, "-m", model]
     if name == "codebuddy":
+        if web_mode == "native_web":
+            turns = str(max(2, min(int(max_web_turns or 6), 10)))
+            return ["-p", "--model", model, "--output-format", "stream-json", "--input-format", "text",
+                    "--permission-mode", "bypassPermissions", "--tools=WebSearch,WebFetch",
+                    "--disallowedTools", CODEBUDDY_DISALLOWED_TOOLS,
+                    "--strict-mcp-config", "--mcp-config", "{}",
+                    "--no-session-persistence", "--max-turns", turns]
         return ["-p", "--model", model, "--output-format", "text", "--input-format", "text",
                 "--permission-mode", "plan", "--tools=", "--strict-mcp-config",
                 "--mcp-config", "{}", "--no-session-persistence", "--max-turns", "1"]
+    require(web_mode == "off", "agy does not permit native_web; must route through proxy_request")
     common = ["--model", model, "--mode", "plan", "--disable-slash-commands"]
     if smoke:
         return [*common, "--output-format", "text", "-p"]
@@ -649,11 +708,104 @@ def runnable(entry):
             and entry.get("launch") and not (os.name == "nt" and Path(path).suffix.lower() in {".cmd", ".bat"}))
 
 
-def complete_l2(entry, model, packet_name, packet, cwd, timeout):
+class SecurityViolationError(ValueError):
+    """Raised when an L2 CLI attempts a forbidden local disk/shell/MCP tool call."""
+
+
+def _parse_codex_native_web_stream(raw_stdout):
+    tool_calls = []
+    last_message = ""
+    for line in raw_stdout.splitlines():
+        row = line.strip()
+        if not row or not row.startswith("{"):
+            continue
+        try:
+            event = json.loads(row)
+        except ValueError:
+            continue
+        item = event.get("item") if isinstance(event, dict) else None
+        if not isinstance(item, dict):
+            continue
+        itype = item.get("type", "")
+        if itype in {"command_execution", "file_change", "mcp_tool_call", "local_shell_call"}:
+            raise SecurityViolationError(f"SECURITY_VIOLATION: codex attempted forbidden tool '{itype}'")
+        if itype == "web_search" and event.get("type") == "item.completed":
+            query = str(item.get("query") or (item.get("action") or {}).get("query") or "").strip()
+            domains = []
+            for res in (item.get("results") or []):
+                if isinstance(res, dict):
+                    dom = res.get("url") or res.get("domain") or ""
+                    if dom:
+                        domains.append(str(dom))
+            tool_calls.append({"tool": "web_search", "query": query[:240], "refs": domains[:8]})
+        elif itype == "agent_message" and event.get("type") == "item.completed":
+            text = item.get("text")
+            if isinstance(text, str) and text.strip():
+                last_message = text
+    return last_message, tool_calls
+
+
+def _parse_codebuddy_native_web_stream(raw_stdout):
+    tool_calls = []
+    final_text = ""
+    session_id = None
+    for line in raw_stdout.splitlines():
+        row = line.strip()
+        if not row or not row.startswith("{"):
+            continue
+        try:
+            event = json.loads(row)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if not session_id and isinstance(event.get("session_id"), str):
+            session_id = event["session_id"]
+        etype = event.get("type")
+        if etype == "assistant":
+            content = (event.get("message") or {}).get("content") or []
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "tool_use":
+                    tname = str(block.get("name") or "")
+                    if tname not in {"WebSearch", "WebFetch"}:
+                        raise SecurityViolationError(
+                            f"SECURITY_VIOLATION: codebuddy attempted forbidden tool '{tname}'"
+                        )
+                    tinput = block.get("input") if isinstance(block.get("input"), dict) else {}
+                    if tname == "WebFetch":
+                        url = str(tinput.get("url") or "").strip()
+                        if url and not re.match(r"^https?://", url, re.I):
+                            raise SecurityViolationError(
+                                f"SECURITY_VIOLATION: codebuddy WebFetch non-http(s) URL '{url[:120]}'"
+                            )
+                        tool_calls.append({"tool": "WebFetch", "url": url[:400]})
+                    else:
+                        tool_calls.append({"tool": "WebSearch", "query": str(tinput.get("query") or "")[:240]})
+        elif etype == "result":
+            if event.get("is_error") or event.get("subtype") != "success":
+                raise ValueError(f"L2 codebuddy native_web result error: {event.get('subtype')}")
+            res_text = event.get("result")
+            if isinstance(res_text, str):
+                final_text = res_text
+    return final_text, session_id, tool_calls
+
+
+def complete_l2_with_audit(entry, model, packet_name, packet, cwd, timeout, *, web_mode="off", max_web_turns=6):
     name = entry["command"]
-    instruction = (f"输入文件：{packet_name}。完整 UTF-8 内容通过标准输入提供。"
-                   "只使用这份输入完成稿件。不要调用工具或写文件，只返回要求的正文。")
-    options = command_options(name, model)
+    if web_mode == "native_web":
+        instruction = (
+            f"输入文件：{packet_name}。完整 UTF-8 内容通过标准输入提供。"
+            "你可以使用本会话放行的受限联网检索工具查证公开资料（严禁尝试访问本地文件或写盘），"
+            "只返回要求的 UTF-8 Markdown 正文，并对自主检索事实标注 [自主检索:S0X] 与精确 URL。"
+        )
+    else:
+        instruction = (
+            f"输入文件：{packet_name}。完整 UTF-8 内容通过标准输入提供。"
+            "只使用这份输入完成稿件。不要调用工具或写文件，只返回要求的正文。"
+        )
+    options = command_options(name, model, web_mode=web_mode, max_web_turns=max_web_turns)
     data = packet
     codex_out = None
     if name == "codex":
@@ -676,22 +828,42 @@ def complete_l2(entry, model, packet_name, packet, cwd, timeout):
         problem = diagnostic(result)
         require(not problem, f"L2 {problem}: exit {result.returncode}")
     try:
-        if name == "codex" and codex_out and codex_out.is_file() and codex_out.stat().st_size > 0:
-            output = codex_out.read_text(encoding="utf-8-sig")
-        else:
-            output = result.stdout.decode("utf-8-sig")
+        raw_stdout = result.stdout.decode("utf-8-sig")
     except UnicodeError as error:
         raise ValueError("L2 stdout is not valid UTF-8") from error
+
     thread = None
-    if name in {"codebuddy", "codex"}:
-        problem = response_problem(result, output, ignore_stderr_on_zero=(name == "codex"))
+    audit_meta = {"web_mode": web_mode, "cli": name, "tool_calls": []}
+
+    if name == "codex":
+        if web_mode == "native_web":
+            stream_msg, tool_calls = _parse_codex_native_web_stream(raw_stdout)
+            audit_meta["tool_calls"] = tool_calls
+            output = (codex_out.read_text(encoding="utf-8-sig")
+                      if codex_out and codex_out.is_file() and codex_out.stat().st_size > 0
+                      else stream_msg)
+        else:
+            output = (codex_out.read_text(encoding="utf-8-sig")
+                      if codex_out and codex_out.is_file() and codex_out.stat().st_size > 0
+                      else raw_stdout)
+        problem = response_problem(result, output, ignore_stderr_on_zero=True)
         require(problem is None, f"L2 {problem}")
-        if name == "codex":
-            m_sid = re.search(r"(?im)^session id:\s*([A-Za-z0-9._-]+)\s*$",
-                              result.stderr.decode("utf-8-sig", errors="replace"))
-            if m_sid:
-                thread = m_sid.group(1)
-    if name == "agy":
+        m_sid = re.search(r"(?im)^session id:\s*([A-Za-z0-9._-]+)\s*$",
+                          result.stderr.decode("utf-8-sig", errors="replace"))
+        if m_sid:
+            thread = m_sid.group(1)
+    elif name == "codebuddy":
+        if web_mode == "native_web":
+            output, thread, tool_calls = _parse_codebuddy_native_web_stream(raw_stdout)
+            audit_meta["tool_calls"] = tool_calls
+            problem = response_problem(result, output, ignore_stderr_on_zero=True)
+            require(problem is None, f"L2 {problem}")
+        else:
+            output = raw_stdout
+            problem = response_problem(result, output, ignore_stderr_on_zero=False)
+            require(problem is None, f"L2 {problem}")
+    else:
+        output = raw_stdout
         try:
             events = [json.loads(row) for row in output.splitlines() if row.strip()]
             require(all(item.get("step_update", {}).get("step_type") != "tool" for item in events),
@@ -704,6 +876,11 @@ def complete_l2(entry, model, packet_name, packet, cwd, timeout):
             raise ValueError("invalid Antigravity result stream") from error
     require(isinstance(output, str) and output.strip() and "\x1b" not in output and "\x00" not in output,
             "L2 returned empty or contaminated stdout")
+    return (output, thread, audit_meta)
+
+
+def complete_l2(entry, model, packet_name, packet, cwd, timeout):
+    output, thread, _ = complete_l2_with_audit(entry, model, packet_name, packet, cwd, timeout, web_mode="off")
     return (output, thread)
 
 

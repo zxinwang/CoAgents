@@ -8,9 +8,16 @@
 
 Any Judge 指首次收任务的 Agent 担任 Judge，实际可选通道取决于该宿主实测能力。Pure Judge 用 `--pure-judge` 启用，所有席位均为 L2 或 L3，0 个宿主原生 Subagent 参战。L2 使用 `--channel SEAT=L2 --l2 SEAT=CLI:MODEL`，同一场允许多个不同绑定。L3 可在 `--model-source SEAT=LABEL` 注明用户指定的外部模型。隔离优先选 `fork_turns="none"` 或同等设置。上下文独立不保证模型不同，模型不同也不保证模型家族不同。流程匿名限制获派文件、路径和会话内容；共享文件系统没有强安全隔离。Judge 复查正文、文件名和附件中的身份线索，映射表与状态只供 Judge 读取。
 
-### L2 的文件与进程契约
+### L2 的文件、进程与安全隔离契约（V0.6.0）
 
-Judge 在 `round_XX/l2_inputs/` 为当前尝试独占保存已登记的输入包。短指令只引用该文件路径。Judge 将文件内容经 UTF-8 stdin 投递，完整稿件不进入 Windows 命令行参数。Codex 在 Windows 优先解析 npm 包内的原生 `codex.exe`，采用 `-a never exec --ignore-user-config --ignore-rules -c mcp_servers={} --skip-git-repo-check --ephemeral --sandbox read-only --color never -m SLUG -C <隔离临时目录> -o <末条输出文件> -`，经 UTF-8 stdin 投递输入并优先读取 `-o` 文件作为纯文本回件，禁用写盘、MCP 与会话持久化。CodeBuddy 采用 `-p --model SLUG --input-format text --output-format text --permission-mode plan --tools= --strict-mcp-config --mcp-config {} --no-session-persistence`，禁用内置工具并载入空 MCP 配置。WorkBuddy 内置 JS 入口使用既有 Node 和其随附的轻量 bundle。Antigravity 正式投递用 `--model SLUG --mode plan --input-format stream-json --output-format stream-json`，单句探测仍用 `-p`。Antigravity 输出的工具事件会使接收失败。
+Judge 在 `round_XX/l2_inputs/` 为当前尝试独占保存已登记的输入包，经 UTF-8 stdin 投递（完整稿件不进入 Windows 命令行参数）。所有子进程均通过 `research_proxy.run_process_tree` 调度：Windows 超时自动调用 `taskkill /PID <pid> /T /F` 强杀整棵子进程树，POSIX 使用 `killpg`，严禁残留僵尸进程。
+
+按本机实测安全边界，三家外部 CLI 在 `自主联网`（`--evidence-mode autonomous`）模式下自动分流：
+- **Codex（受限原生联网）**：阶段 1/3 使用 `--search -a never exec --disable shell_tool --disable unified_exec --disable view_image --disable apps --disable browser_use --disable computer_use --ignore-user-config --ignore-rules -c mcp_servers={} --skip-git-repo-check --ephemeral --sandbox read-only --json -m SLUG -C <隔离空目录> -o <末条输出> -`。JSONL 流由脚本逐行审计，若出现任何 `command_execution`/`file_change`/`mcp_tool_call` 事件立即触发 `SecurityViolationError` 硬拒收；阶段 2 盲审与闭卷模式移除 `--search`。
+- **CodeBuddy（受限原生联网）**：阶段 1/3 使用 `-p --model SLUG --output-format stream-json --input-format text --permission-mode bypassPermissions --tools=WebSearch,WebFetch --disallowedTools Agent,Read,Write,Edit,Bash,PowerShell,Glob,Grep,MultiEdit,NotebookEdit,LS,Task --strict-mcp-config --mcp-config {} --no-session-persistence --max-turns N`。脚本逐行审计 `tool_use`，拒绝任何非 `WebSearch`/`WebFetch` 工具调用及 `file://` 等非 `http(s)://` URL；阶段 2 与闭卷模式退回 `--tools=` 零工具纯文本。
+- **Antigravity（代理点菜代跑）**：因无独立工具白名单参数，全程保持 `--mode plan --disable-slash-commands --input-format stream-json --output-format stream-json` 零工具纯文本（任何工具事件即硬拒收）。在自主模式下通过 `<!-- COAGENTS:TOOL_REQUEST -->` 输出结构化请求，由 `scripts/research_proxy.py` 统一代跑公开网页检索/抓取（带 SSRF 内网/本地 IP 与 `file://` 防火墙）、断网 Python AST 沙箱验算（仅放行数学/统计标准库，`python -I -S` 空目录隔离）及安全只读 Skill 蒸馏，硬裁剪后私密回填本席。
+
+原生联网出现网络/瞬时异常（非安全违规）时，自动降级为纯文本续跑并写入 `research_degraded` 事件日志。所有私有取证回执保存在 `private/research/`，阶段 5 由 `workspace.py verify-citations D` 统一核验。
 
 CLI 在独立临时目录运行。L2 默认超时 600 秒，`init` 或 `configure` 可用 `--l2-timeout SEAT=SECONDS` 按席位覆盖，`run-l2 --timeout` 可覆盖单次尝试。Judge 严格解码 stdout，分开处理 stderr，拒收登录提示、非零退出、无正文或无效封装。回件验证后由 Judge 写入该尝试的原子输出；旧结果和失败原因保留。脚本只记录请求 slug，只有宿主暴露的运行元数据才可作为实际模型或线程证据。CLI 可自行使用既有登录状态，CoAgents 不读取凭证文件。L2 不可用时，保留筹备状态并等待用户决定认证、改选模型或切到 L3。
 

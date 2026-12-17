@@ -109,13 +109,23 @@ CoAgents 会静默探测你本机已装好的外部 CLI（`codex` / `codebuddy` 
 - **`final.html`**：单文件离线交互网页（图片全 Base64 内联、零外链依赖），带左侧吸顶目录、一键打印 PDF，页面最底部还折叠收纳了全部 3 份最终修订稿、6 份盲审与逐条回应原文，随时可查证；
 - **`final.docx`**：深海青封面、彩色语义卡片、宽表自动切横页、自动生成页码与文末附录表的排版级 Word，可直接发给老板、团队或导师。
 
-#### 3 份完整脱敏实产案例（点击直达查看）
+#### 4 份完整脱敏实产案例（点击直达查看）
 
 | 领域 | 辩论课题 | 实产规模与核实证据 | 在线 / 下载查看 |
 |---|---|---|---|
+| **Agent 架构 / Dogfooding（压轴）** | **用 CoAgents 自己辩论自己**：辩手能否自主调用本机 Skill？纯 Skill 硬边界在哪？要不要做成独立开源 App？ | **2 轮对抗** · 3 席 · 12 份盲审 · 60 条批评（36 接受 / 21 部分 / **3 有据拒绝**）· 0 超时 0 泄露 · 3 条官方规范（MCP / Codex CLI / Agent Skills）· 4 张配图 | [Markdown](examples/04-coagents-skill-vs-app/report.md) · [离线 HTML](examples/04-coagents-skill-vs-app/report.html) · [Word](examples/04-coagents-skill-vs-app/report.docx) |
 | **AI 编程 / 就业** | AI 编程 Agent 3 年内会不会大规模替代传统前端？ | 3 席 · 28 条批评 · 6 条一手实证（Stanford ADP / METR RCT / SO 2025 / BLS）· 4 张配图 | [Markdown](examples/03-frontend-vs-ai-agent/report.md) · [离线 HTML](examples/03-frontend-vs-ai-agent/report.html) · [Word](examples/03-frontend-vs-ai-agent/report.docx) |
 | **具身智能 / 机器人** | 未来 3 年端到端 VLA 会取代移动操作中的显式 SLAM 吗？ | 3 席 · 60 条批评 · 12 篇 arXiv 论文（RT-2 / OpenVLA / π0 / ORB-SLAM3 / FAST-LIO2 等）· 4 张配图 | [Markdown](examples/01-vla-vs-explicit-slam/report.md) · [离线 HTML](examples/01-vla-vs-explicit-slam/report.html) · [Word](examples/01-vla-vs-explicit-slam/report.docx) |
 | **机器人商业战略** | 未来 3–5 年 SLAM 产业最先爆发的方向是什么？ | 3 席 · 18 条批评 · 8 条行业与论文凭证（IFR / DHL×Locus / LT-mapper / DynaMem 等）· 4 张配图 | [Markdown](examples/02-slam-next-breakout/report.md) · [离线 HTML](examples/02-slam-next-breakout/report.html) · [Word](examples/02-slam-next-breakout/report.docx) |
+
+> **压轴亮点｜吃自己的狗粮（Dogfooding）**：我们直接让 CoAgents 拉起 3 个异构模型（`hy4std` · `deepseek-v4.1-flash` · `gpt-6-luna`）用 2 轮完整双盲对抗辩论自己的下一代架构。全场首次跑出 **3 条高含金量“有据拒绝”**（守住固定预算与安全隔离红线、拒绝盲目缝合），并给出清晰裁决：**不急着重构独立开源 App 丢掉 CLI 免配登录红利，先以「预制只读证据包 + 断网受控计算网关」切开纯 Skill 硬边界**。直达完整报告：[`report.md`](examples/04-coagents-skill-vs-app/report.md) · [`report.html`](examples/04-coagents-skill-vs-app/report.html) · [`report.docx`](examples/04-coagents-skill-vs-app/report.docx)。
+
+<p align="center">
+  <img src="examples/04-coagents-skill-vs-app/figures/fig1_quadrant.png" alt="CoAgents 下一代演进路线四象限评估图" width="48%">
+  <img src="examples/04-coagents-skill-vs-app/figures/fig4_debate_matrix.png" alt="CoAgents 自我演进辩论末轮双盲交锋矩阵与拒绝分布" width="48%">
+  <br>
+  <em>▲ 压轴案例实产配图：左为五条演进路线四象限评估，右为第 2 轮双盲交锋矩阵与“有据拒绝”立场分布</em>
+</p>
 
 ---
 
@@ -212,10 +222,11 @@ CoAgents/
 │   └── export_report.py                   # 单文件离线 HTML 与专业 Word (.docx) 导出引擎
 ├── templates/                             # 辩手隔离模板与裁判终裁模板
 ├── references/                            # 通道适配契约（adapters.md）与评分规则（rubric.md）
-└── examples/                              # 3 个完整脱敏跨领域案例（MD + HTML + DOCX + 配图）
+└── examples/                              # 4 个完整脱敏跨领域案例（MD + HTML + DOCX + 配图）
     ├── 01-vla-vs-explicit-slam/
     ├── 02-slam-next-breakout/
-    └── 03-frontend-vs-ai-agent/
+    ├── 03-frontend-vs-ai-agent/
+    └── 04-coagents-skill-vs-app/          # 压轴：CoAgents 自我演进 2 轮异构辩论（Dogfooding）
 ```
 
 </details>

@@ -110,13 +110,23 @@ At close, CoAgents bundles charts, parameterized tables, red-highlighted critiqu
 - **`final.html`**: Single-file offline web report (Base64-inlined images, zero external CDNs) with a sticky TOC, one-click PDF print, and collapsible full transcripts of all final revisions, blind reviews, and responses at the bottom.
 - **`final.docx`**: Styled Word report with a Deep Sea Teal cover, colored semantic callout cards, auto-landscape wide tables, page numbers, and auto-generated appendices — ready to send straight to your team or advisor.
 
-#### 3 Complete Desensitized Showcase Reports
+#### 4 Complete Desensitized Showcase Reports
 
 | Domain | Topic | Debate Scale & Verified Sources | Deliverables |
 |---|---|---|---|
+| **Agent Architecture / Dogfooding (Featured)** | **CoAgents Debating Itself**: Can debaters autonomously invoke local Skills? Where is the hard wall of Skill-only? Should it become a standalone open-source App? | **2 full rounds** · 3 seats · 12 blind reviews · 60 critiques (36 accept / 21 partial / **3 principled rejects**) · 0 timeouts, 0 leaks · 3 official specs (MCP / Codex CLI / Agent Skills) · 4 charts | [Markdown](examples/04-coagents-skill-vs-app/report.md) · [Offline HTML](examples/04-coagents-skill-vs-app/report.html) · [Word](examples/04-coagents-skill-vs-app/report.docx) |
 | **AI Coding / Labor** | Will AI Coding Agents Massively Replace Traditional Frontend Engineers Within 3 Years? | 3 seats · 28 critiques · 6 primary studies (Stanford ADP, METR RCT, SO 2025, BLS) · 4 charts | [Markdown](examples/03-frontend-vs-ai-agent/report.md) · [Offline HTML](examples/03-frontend-vs-ai-agent/report.html) · [Word](examples/03-frontend-vs-ai-agent/report.docx) |
 | **Embodied AI / Robotics** | Will End-to-End VLA Replace Explicit SLAM in Mobile Manipulation Within 3 Years? | 3 seats · 60 critiques · 12 arXiv papers (RT-2, OpenVLA, π0, ORB-SLAM3, FAST-LIO2, etc.) · 4 charts | [Markdown](examples/01-vla-vs-explicit-slam/report.md) · [Offline HTML](examples/01-vla-vs-explicit-slam/report.html) · [Word](examples/01-vla-vs-explicit-slam/report.docx) |
 | **Robotics Strategy** | Where Will SLAM Break Out Commercially in the Next 3–5 Years? | 3 seats · 18 critiques · 8 industry & paper receipts (IFR, DHL×Locus, LT-mapper, DynaMem, etc.) · 4 charts | [Markdown](examples/02-slam-next-breakout/report.md) · [Offline HTML](examples/02-slam-next-breakout/report.html) · [Word](examples/02-slam-next-breakout/report.docx) |
+
+> **Featured Highlight · Dogfooding CoAgents on Its Own Next-Gen Architecture**: We ran 3 heterogeneous models (`hy4std` · `deepseek-v4.1-flash` · `gpt-6-luna`) through 2 full double-blind rounds to debate CoAgents' own roadmap. For the first time, debaters landed **3 high-signal principled rejections** — defending fixed budgets and isolation boundaries instead of blindly stitching suggestions together. Verdict in one line: **don't rush into a standalone App and throw away zero-config CLI login reuse; start with a prebuilt read-only evidence pack + air-gapped controlled compute gateway to break past the Skill-only wall.** Read the full outputs: [`report.md`](examples/04-coagents-skill-vs-app/report.md) · [`report.html`](examples/04-coagents-skill-vs-app/report.html) · [`report.docx`](examples/04-coagents-skill-vs-app/report.docx).
+
+<p align="center">
+  <img src="examples/04-coagents-skill-vs-app/figures/fig1_quadrant.png" alt="CoAgents Next-Gen Architecture Four-Quadrant Evaluation" width="48%">
+  <img src="examples/04-coagents-skill-vs-app/figures/fig4_debate_matrix.png" alt="CoAgents Dogfooding Debate Final-Round Matrix and Reject Distribution" width="48%">
+  <br>
+  <em>▲ Featured dogfooding charts: four-quadrant roadmap positioning (left) and Round 2 blind clash matrix highlighting principled rejections (right)</em>
+</p>
 
 ---
 
@@ -213,10 +223,11 @@ CoAgents/
 │   └── export_report.py                   # Self-contained offline HTML & Word (.docx) exporter
 ├── templates/                             # Isolated debater templates & judge-only verdict spec
 ├── references/                            # Channel contracts (adapters.md) & rubric (rubric.md)
-└── examples/                              # 3 desensitized cross-domain showcase cases (MD/HTML/DOCX/PNGs)
+└── examples/                              # 4 desensitized cross-domain showcase cases (MD/HTML/DOCX/PNGs)
     ├── 01-vla-vs-explicit-slam/
     ├── 02-slam-next-breakout/
-    └── 03-frontend-vs-ai-agent/
+    ├── 03-frontend-vs-ai-agent/
+    └── 04-coagents-skill-vs-app/          # Featured: CoAgents dogfooding 2-round debate
 ```
 
 </details>

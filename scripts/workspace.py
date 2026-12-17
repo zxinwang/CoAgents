@@ -40,6 +40,18 @@ MEASURE = re.compile(
     r"|(?:准确率|召回率|成功率|误报率|耗时|延迟|ATE|RMSE|P99|p95)\s*[=:：<>≥≤]+\s*\d+(?:\.\d+)?",
     re.I)
 RECEIPT = re.compile(r"\[已核实:([A-Za-z0-9_-]+)\]")
+PREFAB_RECEIPT = re.compile(r"\[预制凭证:(PE\d{2,})\]")
+STATIC_SKILL_AUDIT_LINE = re.compile(
+    r"^[ \t]*(?:>[ \t]*)?(?:[-*][ \t]+)?(?:\*\*|__)?本轮采纳静态[ \t]*Skill(?:\*\*|__)?[ \t]*[：:][^\n]*",
+    re.I | re.M)
+STATIC_CARD_DEFAULT_MAX_CHARS = 1800
+STATIC_CARD_HARD_MAX_CHARS = 2000
+STATIC_CARD_MIN_CHARS = 300
+STATIC_CARD_NOTICE = "本卡片为只读方法论规范，辩手无工具或脚本执行权限，严禁执行脚本或声称已运行本地脚本。"
+SCRIPT_FENCE = re.compile(
+    r"(?is)^```[ \t]*(?:python|py|bash|sh|zsh|shell|powershell|ps1|cmd|bat|js|javascript|ts|typescript|r)\b[^\n]*\n.*?^```[ \t]*$",
+    re.M)
+FORBIDDEN_CARD_SUFFIXES = frozenset({".py", ".js", ".mjs", ".cjs", ".ts", ".sh", ".ps1", ".bat", ".cmd", ".exe", ".dll"})
 REVIEW_HEADING = re.compile(
     r"^[ \t]*#{2,6}[ \t]*(?:\*\*)?(C\d{2,})[ \t]*[|｜][ \t]*(硬伤纠错|权衡分歧)[ \t]*[|｜][ \t]*(致命缺陷|主要问题|轻微建议)[ \t]*(?:\*\*)?[ \t]*#*[ \t]*$",
     re.M)
@@ -264,6 +276,8 @@ def init(args):
         "updated_at": created, "confirmed": False, "closed": False, "config": config,
         "excluded": [], "exclusion_reasons": {}, "tasks": {}, "paths": {}, "gates": [],
         "review_assignments": {}, "evidence": {},
+        "evidence_pack": None, "evidence_pack_sha256": None,
+        "static_skills": None, "static_skills_sha256": None,
     }
     publish_json(root / "state.json", state)
     append_event(root, {"revision": 0, "at": created, "event": "init", "stage": 0, "round": 0})
@@ -325,10 +339,46 @@ def prepare(root, state, _args):
         print("\n两席阵容每篇仅有一名非作者评审。")
     brief = inside(root, "brief.md").as_posix()
     print(f"\n[查看中立任务书 brief.md](<{brief}>)")
+    pack_info = state.get("evidence_pack")
+    pack_label = (f"已冻结（{len(pack_info.get('ids', []))} 条）" if pack_info else "关闭")
+    static_info = state.get("static_skills")
+    if static_info and static_info.get("cards"):
+        names = [card["name"] for card in static_info["cards"]]
+        skill_label = (", ".join(names[:6]) + f" 等共 {len(names)} 个" if len(names) > 6 else ", ".join(names))
+    elif config["skills"]:
+        names = [Path(item).parent.name for item in config["skills"]]
+        skill_label = (", ".join(names[:6]) + f" 等共 {len(names)} 个" if len(names) > 6 else ", ".join(names))
+    else:
+        skill_label = "none"
+    mode_label = "纯裁判" if config.get("pure_judge") else "常规"
+    print("\n```text")
+    for index, key in enumerate(keys, 1):
+        channel = config["channels"][key]
+        if channel == "L2":
+            binding = config["l2"][key]
+            print(f"{index}. {binding['cli']}: {binding['model']}")
+        elif channel == "L1":
+            source = config["model_sources"].get(key, DEFAULT_SOURCE)
+            print(f"{index}. L1: {source}")
+        else:
+            source = config["model_sources"].get(key, "外部宿主")
+            print(f"{index}. L3: {source}")
+    print(f"轮数: {config['max_rounds']} | 模式: {mode_label}")
+    print(f"证据包: {pack_label} | 静态 Skill: {skill_label}")
+    print("```")
+    if skill_label == "none":
+        try:
+            from probe_env import DEFAULT_SKILLS, cache_paths, format_static_skills_preview, read_cache
+            cached = read_cache(cache_paths(root.parents[2], DEFAULT_SKILLS.resolve()), DEFAULT_SKILLS.resolve())
+            candidates = (cached[2].get("static_skills") or []) if cached else []
+            if candidates:
+                print(f"\n可选静态 Skill（仅注入只读方法论卡片，不执行脚本）：{format_static_skills_preview(candidates, limit=6)}")
+        except (OSError, ValueError):
+            pass
     print("\n**请选择下一步（直接回复数字或用自然语言说明）：**\n"
           "1. **直接开跑**：按上述阵容与任务书启动辩论\n"
           "2. **换模型或切换预设**：更换席位模型、切换快速局（`quick`）或开启纯裁判（`Pure Judge`）\n"
-          "3. **修改轮数或任务书**：调整最大辩论轮数、补充约束或修改 `brief.md`\n\n"
+          "3. **修改轮数或任务书**：调整最大辩论轮数、补充约束或修改 `brief.md`（也可开启证据包或授权静态 Skill）\n\n"
           "当前仅完成筹备，正式研究尚未启动。")
     if ready_l2_count == 0 or len(ready_l2_families) < 2:
         print("\n> 提示：当前可用外部 CLI 不足或暂未形成跨模型家族配阵，可直接回复「开跑」以当前/宿主模式运行；\n"
@@ -345,10 +395,18 @@ def record_evidence(root, state, args):
     emit(state["evidence"][args.id])
 
 
-def evidence_warnings(body, evidence):
+def evidence_warnings(body, evidence, evidence_pack=None):
     warnings = []
+    prefab_ids = set((evidence_pack or {}).get("ids") or [])
     for line_no, line in enumerate(body.splitlines(), 1):
-        if "[待实证]" in line:
+        cited_prefab = PREFAB_RECEIPT.findall(line)
+        valid_prefab = False
+        for pe_id in cited_prefab:
+            if pe_id in prefab_ids:
+                valid_prefab = True
+            else:
+                warnings.append(f"line {line_no}: unknown pre-built evidence ID: {pe_id}")
+        if "[待实证]" in line or valid_prefab:
             continue
         proofs = [evidence[key] for key in RECEIPT.findall(line) if key in evidence]
         for citation in CITATION.findall(line):
@@ -381,8 +439,9 @@ def verify_final_revision(root, original_sha256, current_sha256):
 def inspect_artifact(root, state, relative, kind):
     path = inside(root, relative)
     relative = path.relative_to(root).as_posix()
-    require(relative in {"brief.md", "final/final.md"} or
-            (re.fullmatch(r"(?:round_0[0-6]|handoff)/.+", relative)
+    require(relative in {"brief.md", "final/final.md",
+                         "shared_evidence/evidence_pack.md", "shared_evidence/manifest.json"} or
+            (re.fullmatch(r"(?:round_0[0-6]|handoff|shared_skills)/.+", relative)
              and path.suffix.lower() in {".md", ".json", ".txt"}),
             "artifact must be a debate document")
     with path.open("rb") as stream:
@@ -408,7 +467,8 @@ def inspect_artifact(root, state, relative, kind):
                 "report" if len(parts) > 2 and parts[1] in {"raw_reports", "revisions", "proposals"} else
                 "review" if len(parts) > 2 and parts[1] in {"raw_reviews", "reviews_blind"} else
                 "response" if len(parts) > 2 and parts[1] == "responses" else kind)
-    warnings = evidence_warnings(body, state["evidence"]) if kind in {"report", "review", "final"} else []
+    warnings = (evidence_warnings(body, state["evidence"], state.get("evidence_pack"))
+                if kind in {"report", "review", "final"} else [])
     return {"path": relative, "sha256": digest, "bytes": len(data), "units": units,
             "kind": kind, "warnings": warnings + (prior.get("format_warnings", []) if prior else [])}
 
@@ -491,7 +551,7 @@ def status(root, state, args):
 
 def make_dir(root, state, args):
     require(not state["closed"], "debate is closed")
-    require(re.fullmatch(r"(?:round_0[0-6]|handoff|final|private)"
+    require(re.fullmatch(r"(?:round_0[0-6]|handoff|final|private|shared_evidence|shared_skills)"
                          r"(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)*", args.path),
             "use a permitted runtime directory")
     target = inside(root, args.path)
@@ -625,7 +685,9 @@ def validate_deliverable(root, state, task, kind, body):
             require(any(title == flag and content for title, content in sections),
                     f"report needs a populated section: {flag}")
         top = re.sub(r"(?s)^---[ \t]*\n.*?\n---[ \t]*\n", "", body, count=1).lstrip()
+        top = re.sub(r"^(?:[ \t]*(?:>[ \t]*)?(?:[-*][ \t]+)?(?:\*\*|__)?本轮采纳静态[ \t]*Skill(?:\*\*|__)?[ \t]*[：:][^\n]*\n)+", "", top, count=1, flags=re.I).lstrip()
         top = re.sub(r"^#[ \t]+[^\n]*\n", "", top, count=1).lstrip()
+        top = re.sub(r"^(?:[ \t]*(?:>[ \t]*)?(?:[-*][ \t]+)?(?:\*\*|__)?本轮采纳静态[ \t]*Skill(?:\*\*|__)?[ \t]*[：:][^\n]*\n)+", "", top, count=1, flags=re.I).lstrip()
         summary = re.match(
             r"^(?:#{1,6}[ \t]+)?(?:\*\*|__)?(?:结构化核心摘要|核心摘要|摘要)"
             r"(?:\*\*|__)?[ \t]*(?:[：:](?:\*\*|__)?[ \t]*|\n)", top)
@@ -634,6 +696,9 @@ def validate_deliverable(root, state, task, kind, body):
         require(content.strip(), "report core summary is empty")
         if len(re.sub(r"\s+", "", content)) > 300:
             warnings.append("core summary exceeds 300 characters; keep the opening summary concise")
+        static_info = state.get("static_skills")
+        if static_info and static_info.get("cards") and not STATIC_SKILL_AUDIT_LINE.search(body):
+            warnings.append("report is missing the lightweight static skill audit line (本轮采纳静态 Skill：... / 未使用)")
     elif kind == "review":
         items = list(split_sections(body, REVIEW_HEADING))
         require(items and len({m[1] for m, _ in items}) == len(items),
@@ -707,6 +772,251 @@ def record_task_outputs(root, state, task, entries):
         task["paths"].append(label)
 
 
+def ensure_safe_readonly_source(root, path):
+    resolved = Path(path).expanduser().resolve()
+    require(resolved.is_file(), f"read-only source does not exist: {path}")
+    if root in resolved.parents:
+        rel = resolved.relative_to(root)
+        top_part = rel.parts[0] if rel.parts else ""
+        require(not (top_part in {"private", "handoff", "final"} or re.fullmatch(r"round_0[0-6]", top_part)),
+                f"forbidden source inside debate runtime/private directory: {rel.as_posix()}")
+    return resolved
+
+
+def before_stage1_dispatch(state):
+    return (not state["closed"] and (
+        state["stage"] == 0 or
+        (state["stage"] == 1 and not any(task["stage"] == 1 for task in state["tasks"].values()))
+    ))
+
+
+def register_evidence_pack(root, state, args):
+    require(before_stage1_dispatch(state),
+            "evidence pack must be frozen before stage 1 tasks are dispatched")
+    require(not state.get("evidence_pack_sha256"), "evidence pack is already frozen and read-only")
+    pack_rel = "shared_evidence/evidence_pack.md"
+    manifest_rel = "shared_evidence/manifest.json"
+    pack_path = inside(root, pack_rel)
+    if args.pack:
+        src_pack = ensure_safe_readonly_source(root, args.pack)
+        raw = src_pack.read_bytes()
+        body = raw.decode("utf-8-sig")
+        require(bool(body.strip()), "evidence pack is empty")
+        publish_once(pack_path, raw)
+    else:
+        require(pack_path.is_file(), "shared_evidence/evidence_pack.md not found; create it or pass --pack")
+        raw = pack_path.read_bytes()
+        body = raw.decode("utf-8-sig")
+        require(bool(body.strip()), "evidence pack is empty")
+    require("identity_map.json" not in body, "evidence pack must not reference identity_map.json")
+    frozen_at = now()
+    pack_sha256 = hashlib.sha256(raw).hexdigest()
+    pe_ids = sorted(set(PREFAB_RECEIPT.findall(body)))
+    sources = []
+    seen_sources = set()
+    for item in args.source:
+        resolved = ensure_safe_readonly_source(root, item)
+        key = str(resolved).casefold()
+        if key in seen_sources:
+            continue
+        seen_sources.add(key)
+        sraw = resolved.read_bytes()
+        sources.append({
+            "path": str(resolved),
+            "sha256": hashlib.sha256(sraw).hexdigest(),
+            "bytes": len(sraw),
+            "frozen_at": frozen_at,
+        })
+    manifest = {
+        "schema": 1,
+        "frozen_at": frozen_at,
+        "evidence_pack": {
+            "path": pack_rel,
+            "sha256": pack_sha256,
+            "bytes": len(raw),
+            "ids": pe_ids,
+        },
+        "sources": sources,
+    }
+    manifest_path = inside(root, manifest_rel)
+    manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    publish_once(manifest_path, manifest_bytes)
+    register(state, "evidence_pack", inspect_artifact(root, state, pack_rel, "generic"))
+    register(state, "evidence_pack_manifest", inspect_artifact(root, state, manifest_rel, "generic"))
+    state["evidence_pack_sha256"] = pack_sha256
+    state["evidence_pack"] = {
+        "path": pack_rel,
+        "manifest": manifest_rel,
+        "sha256": pack_sha256,
+        "frozen_at": frozen_at,
+        "ids": pe_ids,
+        "sources": sources,
+    }
+    commit(root, state, "evidence_pack", sha256=pack_sha256, ids=pe_ids)
+    emit(state["evidence_pack"])
+
+
+def distill_skill_card(skill_md_path, max_chars):
+    from probe_env import classify_static_skill, metadata
+
+    resolved = Path(skill_md_path).expanduser().resolve()
+    require(resolved.is_file() and resolved.name == "SKILL.md",
+            f"static skill source must point to an existing SKILL.md: {skill_md_path}")
+    record = metadata(resolved)
+    require(record is not None, f"invalid SKILL.md frontmatter: {skill_md_path}")
+    ok, reason = classify_static_skill(record)
+    require(ok or reason == "tool_heavy_skill",
+            f"skill {record['name']} is not eligible for read-only static card injection ({reason})")
+    raw_text = resolved.read_text(encoding="utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    body = raw_text
+    if body.startswith("---\n"):
+        sep = re.search(r"(?m)^---\s*$", body[4:])
+        if sep is not None:
+            body = body[4 + sep.end():].lstrip("\n")
+    body = SCRIPT_FENCE.sub("（脚本代码已省略：辩手仅参考只读方法论，不执行任何本地脚本）", body)
+    body = re.sub(r"\n{3,}", "\n\n", body).strip()
+    header = (f"# 静态方法论卡片：{record['name']}\n"
+              f"> 定位：{record['description']}\n"
+              f"> 声明：{STATIC_CARD_NOTICE}\n\n")
+    full = header + body
+    truncated = False
+    if len(full) > max_chars:
+        suffix = "\n\n> [已按只读方法论卡片上限截断，完整内容未展开]"
+        budget = max_chars - len(suffix)
+        require(budget > len(header), "max-chars is too small for skill card header")
+        cut = full[:budget]
+        nl = cut.rfind("\n")
+        if nl > len(header) + 80:
+            cut = cut[:nl]
+        full = cut.rstrip() + suffix
+        truncated = True
+    return record["name"], record["description"], full.strip() + "\n", truncated
+
+
+def register_static_skills(root, state, args):
+    from probe_env import EXCLUDED_STATIC_SKILLS
+
+    require(before_stage1_dispatch(state),
+            "static skill cards must be frozen before stage 1 tasks are dispatched")
+    require(not state.get("static_skills_sha256"), "static skill cards are already frozen and read-only")
+    require(args.skill_source or args.skill_card,
+            "provide at least one --skill-source or --skill-card")
+    require(STATIC_CARD_MIN_CHARS <= args.max_chars <= STATIC_CARD_HARD_MAX_CHARS,
+            f"--max-chars must be between {STATIC_CARD_MIN_CHARS} and {STATIC_CARD_HARD_MAX_CHARS}")
+    frozen_at = now()
+    cards = []
+    seen_names = set()
+    for source in args.skill_source:
+        resolved = ensure_safe_readonly_source(root, source)
+        name, description, card_text, truncated = distill_skill_card(resolved, args.max_chars)
+        require(name.casefold() not in seen_names, f"duplicate static skill name: {name}")
+        seen_names.add(name.casefold())
+        card_rel = f"shared_skills/{name}.md"
+        card_bytes = card_text.encode("utf-8")
+        publish_once(inside(root, card_rel), card_bytes)
+        register(state, f"static_skill_{name}", inspect_artifact(root, state, card_rel, "generic"))
+        cards.append({
+            "name": name,
+            "description": description,
+            "card_path": card_rel,
+            "source_path": str(resolved),
+            "chars": len(card_text),
+            "sha256": hashlib.sha256(card_bytes).hexdigest(),
+            "truncated": truncated,
+            "frozen_at": frozen_at,
+        })
+    for entry in args.skill_card:
+        name, sep, path_str = entry.partition("=")
+        name = name.strip()
+        require(sep and NAME.fullmatch(name) and name.casefold() not in EXCLUDED_STATIC_SKILLS,
+                f"invalid static skill card binding (expected NAME=PATH): {entry}")
+        require(name.casefold() not in seen_names, f"duplicate static skill name: {name}")
+        seen_names.add(name.casefold())
+        resolved = ensure_safe_readonly_source(root, path_str.strip())
+        require(resolved.suffix.lower() not in FORBIDDEN_CARD_SUFFIXES
+                and resolved.suffix.lower() in {".md", ".txt"},
+                f"static skill card must be a read-only .md/.txt file, not script source: {resolved.name}")
+        text = resolved.read_text(encoding="utf-8-sig").replace("\r\n", "\n").replace("\r", "\n").strip()
+        require(bool(text), f"static skill card is empty: {resolved}")
+        require(len(text) <= STATIC_CARD_HARD_MAX_CHARS,
+                f"static skill card {name} exceeds hard cap of {STATIC_CARD_HARD_MAX_CHARS} chars ({len(text)})")
+        card_text = text + "\n"
+        card_rel = f"shared_skills/{name}.md"
+        card_bytes = card_text.encode("utf-8")
+        publish_once(inside(root, card_rel), card_bytes)
+        register(state, f"static_skill_{name}", inspect_artifact(root, state, card_rel, "generic"))
+        first_line = next((line.lstrip("#> ").strip() for line in text.splitlines() if line.strip()), name)
+        cards.append({
+            "name": name,
+            "description": first_line[:160],
+            "card_path": card_rel,
+            "source_path": str(resolved),
+            "chars": len(card_text),
+            "sha256": hashlib.sha256(card_bytes).hexdigest(),
+            "truncated": False,
+            "frozen_at": frozen_at,
+        })
+    manifest = {
+        "schema": 1,
+        "frozen_at": frozen_at,
+        "notice": STATIC_CARD_NOTICE,
+        "max_chars": args.max_chars,
+        "cards": cards,
+    }
+    manifest_rel = "shared_skills/manifest.json"
+    manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    publish_once(inside(root, manifest_rel), manifest_bytes)
+    register(state, "static_skills_manifest", inspect_artifact(root, state, manifest_rel, "generic"))
+    manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+    state["static_skills_sha256"] = manifest_sha256
+    state["static_skills"] = {
+        "manifest": manifest_rel,
+        "sha256": manifest_sha256,
+        "frozen_at": frozen_at,
+        "cards": cards,
+    }
+    commit(root, state, "static_skills", sha256=manifest_sha256, count=len(cards))
+    emit(state["static_skills"])
+
+
+def frozen_evidence_pack_sections(root, state):
+    expected = state.get("evidence_pack_sha256")
+    if not expected:
+        return []
+    rel = "shared_evidence/evidence_pack.md"
+    raw = inside(root, rel).read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == expected,
+            "frozen evidence pack sha256 mismatch")
+    body = published_text(root, state, rel)
+    return [("裁判预制只读证据包（全席共享、只读冻结；引用须统一标注 [预制凭证:PE0X]，严禁编造编号）", body)]
+
+
+def frozen_static_skills_sections(root, state):
+    info = state.get("static_skills")
+    expected = state.get("static_skills_sha256")
+    if not (info and expected and info.get("cards")):
+        return []
+    manifest_rel = info.get("manifest", "shared_skills/manifest.json")
+    manifest_raw = inside(root, manifest_rel).read_bytes()
+    require(hashlib.sha256(manifest_raw).hexdigest() == expected,
+            "frozen static skills manifest sha256 mismatch")
+    published_text(root, state, manifest_rel)
+    catalog_lines = [
+        "以下静态 Skill 方法论卡片为**可选项**，由你自主决定是否采纳及采纳哪几张；切勿为了迎合而强行套用无关框架。",
+        f"**严禁伪造执行声明**：{STATIC_CARD_NOTICE}严禁声称“已运行某 Skill 脚本”或“已联网查询”。",
+        "**文首轻量审计行**：请在文首（标题附近）增加一行：`本轮采纳静态 Skill：<名称清单，附一句话理由> / 未使用`。",
+        "",
+        "### 本场授权静态 Skill 目录",
+    ]
+    for card in info["cards"]:
+        catalog_lines.append(f"- `{card['name']}`：{card['description']}")
+    sections = [("授权静态 Skill 卡片目录（可选参考，自主决定是否采纳）", "\n".join(catalog_lines))]
+    for card in info["cards"]:
+        body = published_text(root, state, card["card_path"])
+        sections.append((f"静态 Skill 只读卡片：{card['name']}（可选参考，不执行脚本）", body))
+    return sections
+
+
 def packet_paths(task):
     stage = {1: "agent", 2: "review", 3: "revise"}[task["stage"]]
     base = f"handoff/round_{task['round']:02d}_{stage}_{task['route']}_a{task['attempt']}"
@@ -722,7 +1032,13 @@ def packet_text(root, state, task, *, l2=False):
     rubric = (SKILL / "references/rubric.md").read_text(encoding="utf-8-sig")
     if stage == 1:
         instruction = "独立完成中立任务书。独立形成判断。稿末填写两项自主承诺。"
+        if state.get("evidence_pack_sha256"):
+            instruction += " 如引用裁判预制只读证据包，须统一标注 [预制凭证:PE0X]。"
+        if state.get("static_skills_sha256"):
+            instruction += " 静态 Skill 卡片为可选项，请自主决定是否采纳并在文首写明“本轮采纳静态 Skill：... / 未使用”。"
         inputs = [("共同任务书", published_text(root, state, "brief.md"))]
+        inputs.extend(frozen_evidence_pack_sections(root, state))
+        inputs.extend(frozen_static_skills_sections(root, state))
         for skill in state["config"]["skills"]:
             policy = "按授权必用" if state["config"]["skill_policy"] == "required" else "由你判断是否适用"
             inputs.append((f"授权 Skill，{policy}，路径 {skill}", Path(skill).read_text(encoding="utf-8-sig")))
@@ -731,7 +1047,10 @@ def packet_text(root, state, task, *, l2=False):
         relative = f"round_{task['round']:02d}/proposals/{alias}.md"
         instruction = (f"仅评审下列匿名提案。聚焦最高价值的 3–5 条批评（硬上限 {MAX_CRITIQUES_PER_REVIEW} 条，"
                        "同类问题强制合并，优先致命缺陷与核心权衡分歧）。每条批评给出锚点、分类和严重等级。禁止推断或自报身份。")
+        if state.get("evidence_pack_sha256"):
+            instruction += " 如提案引用 [预制凭证:PE0X]，请对照预制证据包核查是否准确引用或曲解。"
         inputs = [("匿名提案", published_text(root, state, relative))]
+        inputs.extend(frozen_evidence_pack_sections(root, state))
     else:
         original_stage = 1 if task["round"] == 1 else 3
         previous = next(entry for entry in state["tasks"].values()
@@ -750,6 +1069,8 @@ def packet_text(root, state, task, *, l2=False):
             path = f"round_{task['round']:02d}/reviews_blind/{alias}/{review_id}.md"
             inputs.append((review_id, published_text(root, state, path)))
         require(len(inputs) > 1, "publish all anonymous feedback before creating the revision packet")
+        inputs.extend(frozen_evidence_pack_sections(root, state))
+        inputs.extend(frozen_static_skills_sections(root, state))
     text = [
         "# CoAgents 独立任务",
         instruction,
@@ -978,6 +1299,12 @@ def advance(root, state, args):
         require(args.confirm, "explicit user confirmation is required")
         for binding in state["config"].get("l2", {}).values():
             l2_entry(root, binding)
+        if inside(root, "shared_evidence/evidence_pack.md").is_file():
+            require(bool(state.get("evidence_pack_sha256")),
+                    "shared_evidence/evidence_pack.md exists but is not frozen; run register-evidence-pack first")
+        if inside(root, "shared_skills/manifest.json").is_file():
+            require(bool(state.get("static_skills_sha256")),
+                    "shared_skills/manifest.json exists but is not frozen; run register-static-skills first")
         record = inspect_artifact(root, state, "brief.md", "generic")
         register(state, "brief", record)
         state["confirmed"] = True
@@ -1120,7 +1447,8 @@ def main():
     setup.add_argument("--workspace", type=Path, default=Path.cwd())
     setup.add_argument("--slug", required=True)
     for command in ("configure", "prepare", "status", "validate", "mkdir", "task", "handoff",
-                    "exclude", "advance", "evidence", "run-l2"):
+                    "exclude", "advance", "evidence", "run-l2",
+                    "register-evidence-pack", "register-static-skills"):
         commands.add_parser(command).add_argument("debate", type=Path)
     for roster in (setup, commands.choices["configure"]):
         roster.add_argument("--participant", action="append", required=True)
@@ -1147,6 +1475,17 @@ def main():
     evidence.add_argument("--source", required=True)
     evidence.add_argument("--receipt", required=True)
     evidence.add_argument("--mode", choices=("lookup", "measured"), required=True)
+    ev_pack = commands.choices["register-evidence-pack"]
+    ev_pack.add_argument("--pack", type=Path, help="optional source markdown file to freeze into shared_evidence/evidence_pack.md")
+    ev_pack.add_argument("--source", action="append", default=[], type=Path,
+                         help="read-only reference file paths to hash and record in shared_evidence/manifest.json")
+    st_skills = commands.choices["register-static-skills"]
+    st_skills.add_argument("--skill-source", action="append", default=[], type=Path,
+                           help="SKILL.md path to distill into a compact read-only card under shared_skills/")
+    st_skills.add_argument("--skill-card", action="append", default=[], metavar="NAME=PATH",
+                           help="pre-distilled read-only markdown card (<=2000 chars) to freeze under shared_skills/")
+    st_skills.add_argument("--max-chars", type=int, default=STATIC_CARD_DEFAULT_MAX_CHARS,
+                           help=f"hard character cap per distilled card ({STATIC_CARD_MIN_CHARS}-{STATIC_CARD_HARD_MAX_CHARS})")
     check = commands.choices["validate"]
     check.add_argument("path", nargs="?")
     check.add_argument("--kind", choices=KINDS, default="generic")
@@ -1181,7 +1520,9 @@ def main():
         handlers = {"configure": configure, "prepare": prepare, "status": status,
                     "validate": validate, "mkdir": make_dir, "task": change_task,
                     "handoff": consume_handoff, "exclude": exclude, "advance": advance,
-                    "evidence": record_evidence}
+                    "evidence": record_evidence,
+                    "register-evidence-pack": register_evidence_pack,
+                    "register-static-skills": register_static_skills}
         if (args.command == "prepare" or (args.command == "status" and not args.audit)
                 or (args.command == "validate" and not args.record)):
             return handlers[args.command](root, read_json(inside(root, "state.json")), args)

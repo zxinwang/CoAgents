@@ -67,11 +67,17 @@ Proposed 3-seat Pure Judge roster (max 1 round, 0 host subagents competing):
   seat-1 | codex     | gpt-6.2-sol
   seat-2 | codebuddy | hy4flash
   seat-3 | codebuddy | deepseek-v4.1-flash
+  Rounds: 1 | Mode: Pure Judge
+  Evidence Pack: off | Static Skills: none
 
 [View neutral brief.md]
 
 Reply "开跑" / "Go" to start immediately, or tell me in plain language to swap models, change rounds, or add constraints.
 ```
+
+> **New in V0.5 (Optional, Off by Default — Zero Extra Friction):**
+> - **Pre-Built Read-Only Evidence Pack (`shared_evidence/`)**: Flip `Evidence Pack` to `auto` (or attach local read-only files) so the Judge freezes 3–6 neutral `[预制凭证:PE0X]` facts with SHA-256 hashes before Stage 1 dispatch and injects them byte-identically across Stages 1, 2, and 3 — reducing blind `[待实证]` placeholders while keeping headless debaters 100% offline and fair.
+> - **Autonomous Static Skill Cards (`shared_skills/`)**: Run `probe_env.py --list-skills` to discover safe read-only methodology Skills (auto-excluding recursive/high-risk/tool-heavy Skills); authorized Skills are distilled into compact ≤2,000-char read-only cards (no scripts executed) injected into Stages 1 & 3 for debaters to adopt or decline freely.
 
 > No external CLIs installed yet? Only when fewer than 2 cross-family CLIs are available, CoAgents appends a compact 2-line hint letting you reply `Go` to run in host mode right away, or run `python scripts/probe_env.py --doctor` for one-line CLI install & login commands.
 

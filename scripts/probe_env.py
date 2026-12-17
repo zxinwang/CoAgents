@@ -27,6 +27,32 @@ CACHE_TTL = dt.timedelta(hours=24)
 SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
 DEFAULT_SKILLS = Path.home() / ".agents" / "skills"
 DEFAULT_CACHE = Path.home() / ".cache" / "coagents"
+EXCLUDED_STATIC_SKILLS = frozenset({"coagents", "research-debate"})
+STATIC_SKILL_NOTICE = "仅注入只读方法论卡片，辩手不执行其本地脚本"
+PREVIEW_STATIC_SKILLS_LIMIT = 6
+SCRIPT_SUFFIXES = frozenset({".py", ".js", ".mjs", ".cjs", ".ts", ".sh", ".ps1", ".bat", ".cmd", ".r"})
+TOOL_EXEC_BODY_PATTERN = re.compile(
+    r"(?:\b(?:python3?|node|bash|sh|powershell|curl|npm|pip|subprocess|run_command|mcp)\b|"
+    r"scripts/[A-Za-z0-9_.-]+\.(?:py|js|sh|ps1|r))", re.I)
+HIGH_RISK_SKILL_PATTERNS = (
+    ("internal_support", re.compile(r"do not invoke.*standalone|internal shared-reference", re.I)),
+    ("disk_write_or_modify", re.compile(
+        r"写盘|写入本地|删改|删除文件|修改文件|覆盖文件|编辑文件|同步修正|"
+        r"\b(?:write|edit|delete|modify)\s+files?\b|\bgit\s+(?:push|worktree)\b|"
+        r"\b(?:uninstall|migrate)\b", re.I)),
+    ("publish_or_messaging", re.compile(
+        r"发消息|发送消息|消息平台|飞书|推送通知|定时任务|发布到|"
+        r"\b(?:feishu|telegram|slack|discord|webhook|cron)\b|"
+        r"\b(?:send\s+email|scheduled?\s+automation|messaging\s+platform)\b", re.I)),
+    ("remote_or_command_exec", re.compile(
+        r"执行(?:远端|本地)?命令|远端命令|外部\s*cli|cad\s*自动化|浏览器自动化|"
+        r"\b(?:shell\s+command|run\s+commands?|loop_runner|solidworks|playwright|puppeteer|"
+        r"vision\.js|zotero|obsidian|institutional\s+browser)\b", re.I)),
+    ("binary_or_file_generation", re.compile(
+        r"(?:生成|导出|制作).{0,12}(?:pptx|docx|视频)|"
+        r"\b(?:pptx|docx|drawio|downloader)\b|"
+        r"\bexport\s+manuscript\s+scientific\s+figures\b", re.I)),
+)
 WB_BIN = Path("resources/app.asar.unpacked/cli/bin")
 AUTH = re.compile(r"authentication required|please (?:log|sign) in|please use /login|not logged in|"
                   r"unauthorized|(?:^|\D)401(?:\D|$)|未登录|请先登录", re.I)
@@ -94,6 +120,96 @@ def discover_skills(root):
     for entry in entries:
         entry["discovery_conflict"] = names[entry["name"].casefold()] > 1
     return entries, skipped
+
+
+def is_tool_heavy_skill(manifest_path):
+    """Detect skills that ship multiple executable scripts and rely on external CLI/script execution."""
+    try:
+        skill_dir = Path(manifest_path).resolve().parent
+        script_count = 0
+        for item in skill_dir.rglob("*"):
+            if item.is_file() and item.suffix.lower() in SCRIPT_SUFFIXES:
+                script_count += 1
+                if script_count >= 2:
+                    break
+        if script_count < 2:
+            return False
+        text = Path(manifest_path).read_text(encoding="utf-8-sig", errors="replace")[:16384]
+        return bool(TOOL_EXEC_BODY_PATTERN.search(text))
+    except OSError:
+        return False
+
+
+def classify_static_skill(record):
+    name = (record.get("name") or "").strip().casefold()
+    if name in EXCLUDED_STATIC_SKILLS:
+        return False, "self_or_legacy"
+    haystack = f"{record.get('name', '')}\n{record.get('description', '')}"
+    for category, pattern in HIGH_RISK_SKILL_PATTERNS:
+        if pattern.search(haystack):
+            return False, f"high_risk_operation:{category}"
+    manifest_path = record.get("path")
+    if manifest_path and is_tool_heavy_skill(manifest_path):
+        return False, "tool_heavy_skill"
+    return True, None
+
+
+def format_static_skills_preview(skills, limit=PREVIEW_STATIC_SKILLS_LIMIT):
+    names = [item["name"] if isinstance(item, dict) else str(item) for item in skills]
+    if not names:
+        return "无"
+    if len(names) <= limit:
+        return "、".join(names)
+    return "、".join(names[:limit]) + f" 等共 {len(names)} 个（运行 probe_env.py --list-skills 查看全量）"
+
+
+def discover_static_skills(roots):
+    unique_roots = []
+    seen_roots = set()
+    for root in roots:
+        resolved = Path(root).expanduser().resolve()
+        if resolved not in seen_roots:
+            seen_roots.add(resolved)
+            unique_roots.append(resolved)
+    all_entries = []
+    seen_manifests = set()
+    total_skipped = 0
+    for root in unique_roots:
+        entries, skipped = discover_skills(root)
+        total_skipped += skipped
+        for entry in entries:
+            manifest_key = str(Path(entry["path"]).resolve()).casefold()
+            if manifest_key in seen_manifests:
+                continue
+            seen_manifests.add(manifest_key)
+            all_entries.append(dict(entry))
+    names = {}
+    for entry in all_entries:
+        key = entry["name"].casefold()
+        names[key] = names.get(key, 0) + 1
+    eligible = []
+    excluded = []
+    for entry in all_entries:
+        entry["discovery_conflict"] = names[entry["name"].casefold()] > 1
+        ok, reason = classify_static_skill(entry)
+        entry["static_eligible"] = ok
+        entry["exclude_reason"] = reason
+        if ok:
+            entry["injection_mode"] = "read_only_methodology_card"
+            eligible.append({
+                "name": entry["name"],
+                "description": entry["description"],
+                "path": entry["path"],
+                "injection_mode": "read_only_methodology_card",
+                "discovery_conflict": entry["discovery_conflict"],
+            })
+        else:
+            excluded.append({
+                "name": entry["name"],
+                "reason": reason,
+                "path": entry["path"],
+            })
+    return all_entries, eligible, excluded, total_skipped, unique_roots
 
 
 def effective_path():
@@ -869,10 +985,14 @@ def doctor(workspace, candidates, skills):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skills-dir", type=Path, default=DEFAULT_SKILLS)
+    parser.add_argument("--extra-skills-dir", action="append", type=Path, default=[],
+                        help="additional read-only Skills directories to scan")
     parser.add_argument("--workspace", type=Path, default=Path.cwd())
     parser.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE)
     parser.add_argument("--refresh", action="store_true")
     parser.add_argument("--doctor", action="store_true", help="diagnose without sending model prompts")
+    parser.add_argument("--list-skills", action="store_true",
+                        help="list safe read-only static methodology Skills without model calls")
     parser.add_argument("--preset", choices=("deep", "quick", "local"),
                         help="return stage-0 roster arguments from current cached connectivity")
     parser.add_argument("--pure-judge", action="store_true", help="with --preset, forbid host seats")
@@ -888,9 +1008,25 @@ def main():
         skills = args.skills_dir.expanduser().resolve()
         candidates = cache_paths(workspace, skills, args.cache_dir)
         require(not args.pure_judge or args.preset, "--pure-judge requires --preset")
-        if args.doctor or args.preset:
-            require(not (args.doctor and args.preset) and not args.refresh and not args.smoke,
-                    "use --doctor or --preset on its own, without --refresh or --smoke")
+        standalone_modes = sum(bool(flag) for flag in (args.doctor, args.preset, args.list_skills))
+        if standalone_modes:
+            require(standalone_modes == 1 and not args.refresh and not args.smoke,
+                    "use --doctor, --preset or --list-skills on its own, without --refresh or --smoke")
+        skill_roots = [skills, *(item.expanduser().resolve() for item in args.extra_skills_dir)]
+        if args.list_skills:
+            _, eligible, excluded, skipped, unique_roots = discover_static_skills(skill_roots)
+            emit({
+                "skills_roots": [str(item) for item in unique_roots],
+                "notice": STATIC_SKILL_NOTICE,
+                "preview_limit": PREVIEW_STATIC_SKILLS_LIMIT,
+                "preview": format_static_skills_preview(eligible),
+                "eligible_count": len(eligible),
+                "excluded_count": len(excluded),
+                "skipped_manifests": skipped,
+                "eligible_skills": eligible,
+                "excluded_skills": excluded,
+            })
+            return 0
         if args.doctor:
             return doctor(workspace, candidates, skills)
         cached = read_cache(candidates, skills)
@@ -901,10 +1037,16 @@ def main():
             _, path, profile = cached
             emit({**profile, "cache_hit": True, "cache_path": str(path)})
             return 0
-        discovered, skipped = discover_skills(skills)
+        discovered, eligible_static, excluded_static, skipped, unique_roots = discover_static_skills(skill_roots)
         profile = {
             "schema": PROFILE_SCHEMA, "probed_at": now(), "skills_root": str(skills),
-            "skills_root_exists": skills.is_dir(), "skills": discovered, "skipped_manifests": skipped,
+            "skills_roots": [str(item) for item in unique_roots],
+            "skills_root_exists": skills.is_dir(), "skills": discovered,
+            "static_skills": eligible_static,
+            "static_skills_preview": format_static_skills_preview(eligible_static),
+            "static_skills_excluded_count": len(excluded_static),
+            "static_skills_notice": STATIC_SKILL_NOTICE,
+            "skipped_manifests": skipped,
             "cli": [probe_cli(name, workspace) for name in COMMANDS],
         }
         previous = {item["command"]: item for item in cached[2]["cli"]} if cached else {}

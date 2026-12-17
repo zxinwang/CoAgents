@@ -3,7 +3,7 @@ name: coagents
 description: "CoAgents 多智能体科研辩论。用于用户要求独立提案、匿名交叉评审、讨论方案代价并验证修订，或希望通过本地文件接力引入外部模型。"
 ---
 
-# CoAgents V0.4.0
+# CoAgents V0.5.0
 
 最先收到课题的 Agent 担任 Judge（Any Judge）。用户选择 Pure Judge 时，Judge 只负责组织、匿名、验收、核实凭证与裁决，**0 个宿主原生 Subagent 参战**，全部席位走 L2 或 L3。参与者只与 Judge 交接，正文走本地目录（Judge-only Communication）。各席使用真实独立上下文，按[适配规则](references/adapters.md)区分上下文、模型与模型家族独立性。
 
@@ -13,7 +13,16 @@ description: "CoAgents 多智能体科研辩论。用于用户要求独立提案
 
 1. **静默探测环境与缓存**：在工作区运行 `probe_env.py --workspace W --preset deep`；若尚无有效缓存，先静默执行一次零模型调用的轻量探测 `probe_env.py --workspace W`。若可用外部 L2 席位不足且用户需要排查，可用 `probe_env.py --workspace W --doctor` 一次性体检 CLI 安装、登录、可选依赖（`python-docx` / `matplotlib`）及修复命令，全程不发送模型请求。
 2. **自动组阵与中立任务书**：默认按“深度科研局（`--preset deep`）”优先混搭跨 CLI、跨家族主力模型（3 席，默认 1 轮），调用 `workspace.py init --workspace W --slug TOPIC`（传入 `--preset` 返回的 `argv`），并按[任务书模板](templates/brief-and-setup.md)撰写所有席位共享的中立 `brief.md`。
-3. **阶段 0 暂停并输出引导确认单**：直接展示 `workspace.py prepare D` 输出的引导确认单（五列阵容表 + `brief.md` 链接 + 编号菜单：`1. 直接开跑` / `2. 换模型或切换预设` / `3. 修改轮数或任务书`，支持用户回复数字或自然语言）。未收到明确放行且 L2 实测未全部就绪前，绝不启动辩手。
+3. **阶段 0 暂停并输出引导确认单**：直接展示 `workspace.py prepare D` 输出的引导确认单（五列阵容表 + `brief.md` 链接 + 可复制启动配置块 + 编号菜单：`1. 直接开跑` / `2. 换模型或切换预设` / `3. 修改轮数或任务书`，支持用户回复数字或自然语言）。未收到明确放行且 L2 实测未全部就绪前，绝不启动辩手。
+   - **极简可复制启动配置块（默认关闭扩展项，保持「开跑」零负担）**：
+     ```text
+     1. <cli>: <model>
+     2. <cli>: <model>
+     3. <cli>: <model>
+     轮数: <N> | 模式: <纯裁判 / 常规>
+     证据包: 关闭 | 静态 Skill: none
+     ```
+     用户可将 `证据包` 改为 `自动预制`（或附带本地只读参考文件路径），也可将 `静态 Skill` 改为 `probe_env.py --list-skills` 探测出的候选只读方法论 Skill 名称（仅注入只读方法论卡片，辩手不执行其本地脚本）。Pre-flight 确认单最多展示 **5–6 个**高匹配纯只读方法论候选，其余折叠为 `等共 N 个（运行 probe_env.py --list-skills 查看全量）`，严禁刷屏；工具脚本型 Skill 默认降级不推荐，但用户仍可显式通过 `--skill-source` 或名称指定（脚本仍自动剥离不执行）。
    - **条件触发提示（仅外部 CLI 不足时显示）**：仅当探测到可用外部 CLI 数量不足（0 个或无法组成跨模型家族配阵）时，在启动确认单下方追加 2 行紧凑提示，告知用户可直接回复「开跑」用当前/宿主模式运行，或执行 `python scripts/probe_env.py --doctor` 查看 `codex` / `codebuddy` / `agy` CLI 的一键安装与登录指引；已有完整异构外部 CLI 环境的用户不显示此提示。
 4. **全程透明播报与自动三轨交付**：放行后，阶段 1–4 每完成一步输出一行简短进度播报；阶段 5 自动完成联网核实凭证、撰写深度研报风 `final/final.md`、调用 `render_charts.py` 生成 300 DPI 配图，并经 `workspace.py advance D` 闭档导出离线 `final/final.html` 与可选 `final/final.docx`。
 
@@ -25,10 +34,13 @@ description: "CoAgents 多智能体科研辩论。用于用户要求独立提案
 
 ## 阶段 0–5 执行流程
 
-0. **筹备与确认。** 拟定阵容、写 `brief.md`、运行 `workspace.py prepare D` 呈现引导确认单。用户需调整阵容、通道、模型或轮数时，用 `workspace.py configure D` 重设并重新出表；收到明确确认且全部 L2 均具 24 小时有效实测后，调用 `workspace.py advance D --confirm`。
-1. **独立提案。** 各席位读取同一份已登记 `brief.md` 与授权 Skill 绝对路径，按[辩手初稿模板](templates/debater-proposal.md)独立成稿（文首紧接 ≤300 字 `## 核心摘要`，文末必填 `## 核心押注` 与 `## 主动放弃的代价`）。Judge 仅用脚本生成的随机 `job_…` 作为路由与文件名。
-2. **匿名交叉评审。** Judge 用 `anonymize.py init-map` 建立私有映射并发布匿名提案。默认每篇两位非作者评审（两席时一位）。每个评审上下文**仅注入**[辩手盲审模板](templates/debater-review.md)与[评分规则](references/rubric.md)，绝不暴露裁判终裁模板。**单份盲审硬控聚焦 3–5 条最高价值批评（硬上限 6 条，同类项强制合并，优先致命缺陷与核心权衡分歧）**，确保 3 席互评总批评稳定在 18–30 条高信噪比区间。进入阶段 3 时自动分配逐件评审编号。
-3. **匿名回应与修订。** Judge 用 `anonymize.py review` 发布逐件盲评并登记；新上下文派发时**仅注入**[辩手回应与修订模板](templates/debater-response.md)、[评分规则](references/rubric.md)、作者上一版全文及对应全部盲评。附核心纪律：**保留可辩护的核心押注；只要接受或部分接受并新增模块、算力、复杂度、实验臂、场景、日期簇或统计工作，必须填写 `删减或弱化：` 兑现成本守恒（校验容错告警但不因单行漏填强迫整篇重跑）；无意支付代价时应有据拒绝或诚实标“需实验验证”；迎合拼接扣分，有据坚守加分，严禁为凑数拒绝。** 逐项回应与完整修订稿分离落盘。
+0. **筹备与确认。** 拟定阵容、写 `brief.md`、运行 `workspace.py prepare D` 呈现引导确认单。阶段 0 默认不强制联网耗时（`证据包: 关闭 | 静态 Skill: none`）。用户需调整阵容、通道、模型或轮数时，用 `workspace.py configure D` 重设并重新出表；收到明确放行且全部 L2 均具 24 小时有效实测后：
+   - **若用户开启证据包**：在**阶段 1 任务派发前**（支持阶段 0 确认前，或收到用户确认后、派发首个阶段 1 任务前），裁判用宿主联网/只读能力搜集 3–6 条中立核心事实或读取用户指定的本地只读材料，整理为带 `[预制凭证:PE01]` 与精确出处/日期的 `shared_evidence/evidence_pack.md`，运行 `workspace.py register-evidence-pack D [--source ...]` 冻结写入 `manifest.json` 并在 `state.json` 记录 `evidence_pack_sha256`。阶段 1 启动后只读不可改、不可重复覆盖；严禁将任何对手稿件或映射表写入 `shared_evidence/`。
+   - **若用户授权静态 Skill**：先通过 `probe_env.py --workspace W --list-skills` 获取经安全过滤的只读方法论候选清单（自动排除 `CoAgents`、`research-debate` 与高危操作类 Skill，并将重度依赖脚本执行的工具型 Skill 默认降级不推荐），在**阶段 1 任务派发前**用 `workspace.py register-static-skills D --skill-source ...`（或 `--skill-card NAME=PATH`）蒸馏为紧凑只读卡片（单卡硬上限 1,500–2,000 字符，严禁塞入脚本源码），冻结落盘至 `shared_skills/` 并登记 SHA-256。
+   - 调用 `workspace.py advance D --confirm` 进入阶段 1。
+1. **独立提案。** 各席位读取同一份已登记 `brief.md`；若已冻结 `shared_evidence/evidence_pack.md` 或 `shared_skills/`，脚本将其以**字节完全一致**的方式同步附入全部席位的阶段 1 输入包。辩手按[辩手初稿模板](templates/debater-proposal.md)独立成稿（文首紧接 ≤300 字 `## 核心摘要`，文末必填 `## 核心押注` 与 `## 主动放弃的代价`；静态 Skill 卡片为可选项，由辩手自主决定是否采纳并在文首标注 `本轮采纳静态 Skill：<名称清单，附一句话理由> / 未使用`；引用预制证据包统一使用 `[预制凭证:PE0X]`，严禁伪造“已运行脚本/已联网查询”）。Judge 仅用脚本生成的随机 `job_…` 作为路由与文件名。
+2. **匿名交叉评审。** Judge 用 `anonymize.py init-map` 建立私有映射并发布匿名提案。默认每篇两位非作者评审（两席时一位）。每个评审上下文**仅注入**[辩手盲审模板](templates/debater-review.md)、[评分规则](references/rubric.md)以及已冻结的 `shared_evidence/evidence_pack.md`（字节一致，便于盲审方核查对手是否准确引用或曲解 `[预制凭证:PE0X]`；不注入 `shared_skills/` 卡片，绝不暴露裁判终裁模板）。**单份盲审硬控聚焦 3–5 条最高价值批评（硬上限 6 条，同类项强制合并，优先致命缺陷与核心权衡分歧）**，确保 3 席互评总批评稳定在 18–30 条高信噪比区间。进入阶段 3 时自动分配逐件评审编号。
+3. **匿名回应与修订。** Judge 用 `anonymize.py review` 发布逐件盲评并登记；新上下文派发时**仅注入**[辩手回应与修订模板](templates/debater-response.md)、[评分规则](references/rubric.md)、作者上一版全文、对应全部盲评、已冻结的 `shared_evidence/evidence_pack.md`（便于回查原凭证）及已冻结的 `shared_skills/` 只读卡片目录与正文（字节一致，由辩手自主决定是否采纳并在修订稿文首写轻量审计行）。附核心纪律：**保留可辩护的核心押注；只要接受或部分接受并新增模块、算力、复杂度、实验臂、场景、日期簇或统计工作，必须填写 `删减或弱化：` 兑现成本守恒（校验容错告警但不因单行漏填强迫整篇重跑）；无意支付代价时应有据拒绝或诚实标“需实验验证”；迎合拼接扣分，有据坚守加分，严禁为凑数拒绝。** 逐项回应与完整修订稿分离落盘。
 4. **轮次门控。** Judge 核查实质改动、结构告警与剩余争议，记录决定与理由。达到轮数上限、无实质修订、或分歧只能靠实机实验裁决时结束并进入阶段 5；否则回到阶段 2。
 5. **终裁与深度研报交付。** 用 `anonymize.py restore` 还原身份映射，核查全部初稿、修订稿、盲审与逐条回应，并通过工具核实外部文献/行业案例登记证据凭证（`workspace.py evidence`）。严格按[裁判终裁深度研报模板](templates/judge-verdict.md)撰写 `final/final.md`：
    - **去公式研报风**：告别论文公式墙，用直白机制闭环 + 一句话逻辑口诀 + 具象算例 `[示意算例]` 讲透机理（保留关键工程门槛数值）；

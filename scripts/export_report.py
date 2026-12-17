@@ -39,7 +39,7 @@ INLINE = re.compile(
     r"|(?P<link>\[([^\]\n]+)\]\(([^)\n]+)\))"
     r"|(?P<strong_b>\*\*(?:[^*\n]|\*(?!\*))+?\*\*|__[^_\n]+?__)"
     r"|(?P<italic>(?<![A-Za-z0-9_*])\*(?![\s*])[^*\n]+?(?<!\s)\*(?![A-Za-z0-9_*]))"
-    r"|(?P<tag>\[(?:已核实[^\]\n]*|待实证|设定值|典型情景推演|示意算例)\])"
+    r"|(?P<tag>\[(?:已核实[^\]\n]*|预制凭证[^\]\n]*|待实证|设定值|典型情景推演|示意算例)\])"
 )
 
 # Common LaTeX symbol translations for clean readable rendering in archive & prose
@@ -303,8 +303,13 @@ def archive(root, state):
             referenced.setdefault(path, label)
     summary = (f"{len(reviews)} 份盲审 · {critique_count} 条批评 · {sum(replies.values())} 条回应（"
                + "、".join(f"{stance} {replies[stance]}" for stance in STANCE) + "）")
-    evidence = (f"本场登记 {len(state.get('evidence', {}))} 条核实凭证。"
-                " [已核实] 对应本场凭证，[待实证] 尚待实测，[设定值] 为拟定参数或门槛。")
+    prefab_count = len((state.get("evidence_pack") or {}).get("ids") or [])
+    if prefab_count:
+        evidence = (f"本场登记 {len(state.get('evidence', {}))} 条核实凭证、{prefab_count} 条预制凭证。"
+                    " [已核实] 对应本场核实凭证，[预制凭证] 对应阶段 1 前冻结的共享只读证据，[待实证] 尚待实测，[设定值] 为拟定参数或门槛。")
+    else:
+        evidence = (f"本场登记 {len(state.get('evidence', {}))} 条核实凭证。"
+                    " [已核实] 对应本场凭证，[预制凭证] 对应裁判预制共享只读证据，[待实证] 尚待实测，[设定值] 为拟定参数或门槛。")
     models_summary = " · ".join(row[3] for row in roster)
     return {
         "root": root,
@@ -617,6 +622,7 @@ def html_inline(text, source, anchors, *, clean_latex=False, strip_code_ticks=Fa
                         parts.append(escape(label))
             elif kind == "tag":
                 cls = ("badge-verified" if value.startswith("[已核实") else
+                       "badge-prefab" if value.startswith("[预制凭证") else
                        "badge-scenario" if value in {"[典型情景推演]", "[示意算例]"} else
                        "badge-pending" if value == "[待实证]" else "badge-meta")
                 parts.append(f'<span class="badge {cls}">{escape(value)}</span>')
@@ -630,12 +636,12 @@ def html_inline(text, source, anchors, *, clean_latex=False, strip_code_ticks=Fa
                 inner = value.replace(STAR_TOKEN, "*")
                 if strip_code_ticks:
                     # Render inner tag badges or clean text without raw backtick box in headings
-                    if re.fullmatch(r"\[(?:已核实[^\]\n]*|待实证|设定值|典型情景推演|示意算例)\]", inner):
+                    if re.fullmatch(r"\[(?:已核实[^\]\n]*|预制凭证[^\]\n]*|待实证|设定值|典型情景推演|示意算例)\]", inner):
                         parts.append(html_inline(inner, source, anchors, clean_latex=clean_latex))
                     else:
                         parts.append(escape(inner))
                 else:
-                    if re.fullmatch(r"\[(?:已核实[^\]\n]*|待实证|设定值|典型情景推演|示意算例)\]", inner):
+                    if re.fullmatch(r"\[(?:已核实[^\]\n]*|预制凭证[^\]\n]*|待实证|设定值|典型情景推演|示意算例)\]", inner):
                         parts.append(html_inline(inner, source, anchors, clean_latex=clean_latex))
                     else:
                         parts.append(f"<code>{escape(inner)}</code>")
@@ -791,6 +797,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#F1F5F9;border:1px so
 .crit-hl{color:var(--red);font-weight:700;background:rgba(198,40,40,.08);padding:1px 4px;border-radius:3px}
 .badge{display:inline-block;font-size:11.5px;font-weight:600;padding:1px 6px;border-radius:999px;vertical-align:1px;margin:0 2px;white-space:nowrap}
 .badge-verified{background:#E6F4EE;color:#166534;border:1px solid #BBF7D0}
+.badge-prefab{background:#E6F4F6;color:#0F5F6E;border:1px solid #B6DCE3}
 .badge-scenario{background:#FEF3C7;color:#92400E;border:1px solid #FDE68A}
 .badge-pending{background:#FFF4E0;color:#9A5B13;border:1px solid #F7D8A0}
 .badge-meta{background:#F1F5F9;color:#475569;border:1px solid #CBD5E1}
@@ -1197,7 +1204,7 @@ def render_docx(data):
                     continue
                 if kind == "code":
                     inner = value.replace(STAR_TOKEN, "*").strip("`")
-                    if re.fullmatch(r"\[(?:已核实[^\]\n]*|待实证|设定值|典型情景推演|示意算例)\]", inner):
+                    if re.fullmatch(r"\[(?:已核实[^\]\n]*|预制凭证[^\]\n]*|待实证|设定值|典型情景推演|示意算例)\]", inner):
                         add_inline(
                             paragraph, inner,
                             default_color=default_color, default_size=default_size,
@@ -1235,6 +1242,8 @@ def render_docx(data):
                     run.bold = True
                     if display.startswith("[已核实"):
                         run.font.color.rgb = RGBColor.from_string("166534")
+                    elif display.startswith("[预制凭证"):
+                        run.font.color.rgb = RGBColor.from_string("0F5F6E")
                     elif display in {"[典型情景推演]", "[示意算例]"}:
                         run.font.color.rgb = RGBColor.from_string(AMBER_DARK)
                     else:

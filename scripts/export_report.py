@@ -33,7 +33,7 @@ IMAGE_LINE = re.compile(r"^!\[([^\]]*)\]\(([^)\n]+)\)[ \t]*$")
 CAPTION_LINE = re.compile(r"^(?:\*|_)(?!\s)(.+?)(?<!\s)(?:\*|_)$")
 CALLOUT_TAG = re.compile(r"^\[!(KEY|CASE|WARN|CRITIQUE)\][ \t]*$", re.I)
 
-TAG_PATTERN = r"\[(?:已核实[^\]\n]*|预制凭证[^\]\n]*|自主检索[^\]\n]*|工具验算[^\]\n]*|未复核|待实证|设定值|典型情景推演|示意算例)\]"
+TAG_PATTERN = r"\[(?:已核实[^\]\n]*|预制凭证[^\]\n]*|自主检索[^\]\n]*|工具验算[^\]\n]*|实证日志[^\]\n]*|代码核验[^\]\n]*|实验失败[^\]\n]*|未复核|待实证|设定值|典型情景推演|示意算例)\]"
 
 INLINE = re.compile(
     r"(?P<code>``[^`\n]+``|`[^`\n]+`)"
@@ -307,16 +307,54 @@ def archive(root, state):
                + "、".join(f"{stance} {replies[stance]}" for stance in STANCE) + "）")
     prefab_count = len((state.get("evidence_pack") or {}).get("ids") or [])
     auto_tasks = len(state.get("research_receipts") or {})
+    exp_map = state.get("exp_receipts") or {}
+    emp_rows = []
+    primary_metric = (state.get("eval_spec") or {}).get("primary_metric") or ""
+    id_names = {seat: details.get("identity") or config["display"][seat]
+                for seat, details in identity.get("participants", {}).items()}
+    for rid, rec in sorted(exp_map.items()):
+        if not isinstance(rec, dict) or not rid.startswith(("R", "F")):
+            continue
+        seat = rec.get("participant", "")
+        disp_name = id_names.get(seat) or proposals.get(seat, seat)
+        alias_s = proposals.get(seat, "—")
+        metrics = rec.get("eval_metrics") or {}
+        if primary_metric and primary_metric in metrics:
+            val = metrics[primary_metric]
+            metric_txt = f"{primary_metric}={val:.4f}" if isinstance(val, float) else f"{primary_metric}={val}"
+        elif metrics:
+            k0, v0 = next(iter(metrics.items()))
+            metric_txt = f"{k0}={v0:.4f}" if isinstance(v0, float) else f"{k0}={v0}"
+        else:
+            metric_txt = "—"
+        if rec.get("reused_from"):
+            rid_cell = f"{rid} (复用 {rec['reused_from']})"
+        else:
+            rid_cell = f"R{rec.get('round', 0)} · {rid}"
+        mem_txt = f"{float(rec.get('peak_ram_mb') or 0):.0f} MB / {float(rec.get('peak_vram_mb') or 0):.0f} MB"
+        emp_rows.append((
+            f"{disp_name} ({alias_s})",
+            rid_cell,
+            rec.get("status", "unknown"),
+            metric_txt,
+            f"{float(rec.get('wall_clock_s') or 0):.2f}",
+            mem_txt,
+            f"{float(rec.get('gpu_hours') or 0):.6f}",
+            str(rec.get("receipt_sha256", ""))[:12] or "—",
+        ))
     ev_mode = (state.get("config") or {}).get("evidence_mode", "prefab" if prefab_count else "closed")
     ev_mode_zh = {"autonomous": "自主联网", "prefab": "裁判预制", "closed": "纯闭卷"}.get(ev_mode, ev_mode)
+    emp_mode_zh = " · 闭环实测" if (state.get("config") or {}).get("empirical_mode") == "empirical" else ""
     extra_ev = []
     if prefab_count:
         extra_ev.append(f"{prefab_count} 条预制凭证")
     if auto_tasks:
         extra_ev.append(f"{auto_tasks} 席次自主取证/验算记录")
+    if emp_rows:
+        extra_ev.append(f"{len(emp_rows)} 份实证运行回执")
     extra_str = ("、" + "、".join(extra_ev)) if extra_ev else ""
-    evidence = (f"取证模式：{ev_mode_zh}；本场登记 {len(state.get('evidence', {}))} 条核实凭证{extra_str}。"
-                " [已核实] 为裁判核实凭证，[自主检索] / [工具验算] 为参辩模型自主检索与离线验算，[预制凭证] 为共享只读证据，[未复核] / [待实证] 尚待实测，[设定值] 为拟定参数或门槛。")
+    evidence = (f"取证模式：{ev_mode_zh}{emp_mode_zh}；本场登记 {len(state.get('evidence', {}))} 条核实凭证{extra_str}。"
+                " [已核实] 为裁判核实凭证，[实证日志] / [代码核验] / [实验失败] 为闭环实测回执，[自主检索] / [工具验算] 为参辩模型自主检索与离线验算，[预制凭证] 为共享只读证据，[未复核] / [待实证] 尚待实测，[设定值] 为拟定参数或门槛。")
     models_summary = " · ".join(row[3] for row in roster)
     return {
         "root": root,
@@ -338,6 +376,7 @@ def archive(root, state):
         "identity": identity_rows,
         "assignments": assignments,
         "evolution": evolution,
+        "empirical_runs": emp_rows,
         "references": [(label, path) for path, label in referenced.items()],
     }
 
@@ -629,6 +668,9 @@ def html_inline(text, source, anchors, *, clean_latex=False, strip_code_ticks=Fa
                         parts.append(escape(label))
             elif kind == "tag":
                 cls = ("badge-verified" if value.startswith("[已核实") else
+                       "badge-emp-log" if value.startswith("[实证日志") else
+                       "badge-code-check" if value.startswith("[代码核验") else
+                       "badge-exp-fail" if value.startswith("[实验失败") else
                        "badge-prefab" if value.startswith("[预制凭证") else
                        "badge-auto-search" if value.startswith("[自主检索") else
                        "badge-tool-calc" if value.startswith("[工具验算") else
@@ -806,6 +848,9 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#F1F5F9;border:1px so
 .crit-hl{color:var(--red);font-weight:700;background:rgba(198,40,40,.08);padding:1px 4px;border-radius:3px}
 .badge{display:inline-block;font-size:11.5px;font-weight:600;padding:1px 6px;border-radius:999px;vertical-align:1px;margin:0 2px;white-space:nowrap}
 .badge-verified{background:#E6F4EE;color:#166534;border:1px solid #BBF7D0}
+.badge-emp-log{background:#ECFDF5;color:#047857;border:1px solid #A7F3D0}
+.badge-code-check{background:#E0F2FE;color:#0369A1;border:1px solid #BAE6FD}
+.badge-exp-fail{background:#FEF2F2;color:#B91C1C;border:1px solid #FECACA}
 .badge-prefab{background:#E6F4F6;color:#0F5F6E;border:1px solid #B6DCE3}
 .badge-auto-search{background:#EFF6FF;color:#1D4ED8;border:1px solid #BFDBFE}
 .badge-tool-calc{background:#F5F3FF;color:#6D28D9;border:1px solid #DDD6FE}
@@ -875,6 +920,7 @@ STATS = ("提案", "发出盲审", "提出批评", "收到批评", "逐条回应
 IDENTITIES = ("提案", "席位", "身份", "CLI / 通道", "指定模型")
 ASSIGNMENTS = ("评审", "轮次", "评审者提案", "被评审提案")
 EVOLUTION = ("提案", "轮次", "工件", "登记路径")
+EMPIRICAL_RUNS = ("模型 / 提案", "轮次与回执", "实跑状态", "关键指标", "墙钟时间(s)", "峰值内存 / 显存", "GPU-hours", "回执哈希")
 
 
 def render_html(data):
@@ -930,6 +976,8 @@ def render_html(data):
         "<h4>席位身份还原</h4>", metadata_table(IDENTITIES, data["identity"]),
         "<h4>盲审分派记录</h4>", metadata_table(ASSIGNMENTS, data["assignments"]),
         "<h4>交锋与回应统计</h4>", metadata_table(STATS, data["stats"]),
+        *(("<h4>实证运行治理与算力审计汇总</h4>", metadata_table(EMPIRICAL_RUNS, data["empirical_runs"]))
+          if data.get("empirical_runs") else ()),
         "<h4>核心工件登记路径</h4>", metadata_table(EVOLUTION, data["evolution"]),
         "</div></details></section>",
     ))
@@ -1251,18 +1299,37 @@ def render_docx(data):
                     run.italic = True
                 if kind == "tag":
                     run.bold = True
+                    badge_fill = None
                     if display.startswith("[已核实"):
                         run.font.color.rgb = RGBColor.from_string("166534")
+                        badge_fill = "E6F4EE"
+                    elif display.startswith("[实证日志"):
+                        run.font.color.rgb = RGBColor.from_string("047857")
+                        badge_fill = "ECFDF5"
+                    elif display.startswith("[代码核验"):
+                        run.font.color.rgb = RGBColor.from_string("0369A1")
+                        badge_fill = "E0F2FE"
+                    elif display.startswith("[实验失败"):
+                        run.font.color.rgb = RGBColor.from_string("B91C1C")
+                        badge_fill = "FEF2F2"
                     elif display.startswith("[预制凭证"):
                         run.font.color.rgb = RGBColor.from_string("0F5F6E")
+                        badge_fill = "E6F4F6"
                     elif display.startswith("[自主检索"):
                         run.font.color.rgb = RGBColor.from_string("1D4ED8")
+                        badge_fill = "EFF6FF"
                     elif display.startswith("[工具验算"):
                         run.font.color.rgb = RGBColor.from_string("6D28D9")
+                        badge_fill = "F5F3FF"
                     elif display in {"[典型情景推演]", "[示意算例]"}:
                         run.font.color.rgb = RGBColor.from_string(AMBER_DARK)
+                        badge_fill = "FEF3C7"
                     else:
                         run.font.color.rgb = RGBColor.from_string(MUTED)
+                        badge_fill = "F1F5F9"
+                    if badge_fill:
+                        rPr = run._element.get_or_add_rPr()
+                        rPr.append(parse_xml(f'<w:shd {nsdecls("w")} w:val="clear" w:color="auto" w:fill="{badge_fill}"/>'))
                     if not default_size:
                         run.font.size = Pt(9.2)
 
@@ -1570,6 +1637,9 @@ def render_docx(data):
     doc.add_heading("附录　参战阵容、交锋统计与完整归档索引", level=1)
     add_styled_table(ROSTER, data["roster"], auto_landscape=False)
     add_styled_table(STATS, data["stats"], auto_landscape=False)
+    if data.get("empirical_runs"):
+        doc.add_heading("实证运行治理与算力审计汇总", level=2)
+        add_styled_table(EMPIRICAL_RUNS, data["empirical_runs"], auto_landscape=True)
     doc.add_heading("核心修订演进索引（本地登记路径）", level=2)
     add_styled_table(EVOLUTION, data["evolution"], column_mm=(28, 13, 23, 106), auto_landscape=False)
     if data["references"]:

@@ -5,6 +5,7 @@
 **One prompt to launch a double-blind, cross-model debate — delivered as a visual Markdown, offline HTML & Word research report**
 
 <p>
+  <img src="https://img.shields.io/badge/Release-v1.0.0-0F4C5C.svg" alt="v1.0.0">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0F4C5C.svg" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/Python-3.9%2B-335C67.svg" alt="Python 3.9+">
   <img src="https://img.shields.io/badge/Agent%20Skill-Codex%20%7C%20Antigravity%20%7C%20Claude%20Code-E09F3E.svg" alt="Agent Skill">
@@ -19,8 +20,8 @@
 
 ---
 
-Most multi-agent discussions share the same flaw: **models flatter each other, accept every suggestion blindly, and stitch together bloated "do-everything" answers**.  
-**CoAgents** is a drop-in Agent Skill that flips that dynamic. Send one tough research or architecture question, and it orchestrates **multiple distinct model families** in isolated contexts to write independent proposals, tear into each other via **double-blind peer review**, revise under **strict cost conservation**, verify primary sources online, and deliver a ready-to-share **Markdown + single-file offline HTML + styled Word (`.docx`)** report.
+Most multi-agent discussions share the same flaw: **models flatter each other, accept every suggestion blindly, and stitch together bloated "do-everything" answers — often without running a single line of code**.  
+**CoAgents v1.0.0** is a drop-in Agent Skill that flips that dynamic. Send one tough research or engineering question, and it orchestrates **multiple distinct model families** in isolated contexts to write independent proposals — and in **empirical closed-loop mode**, submit runnable code, execute on a **dynamic CPU/RAM/GPU queue**, tear into each other's **anonymized code diff & immutable raw logs** via double-blind review, revise under **strict cost conservation**, and deliver a ready-to-share **Markdown + single-file offline HTML + styled Word (`.docx`)** report.
 
 ### What the Output Actually Looks Like
 
@@ -75,9 +76,12 @@ Proposed 3-seat Pure Judge roster (max 1 round, 0 host subagents competing):
 Reply "开跑" / "Go" to start immediately, or tell me in plain language to swap models, change rounds, or add constraints.
 ```
 
-> **New in V0.6.0 (Autonomous Debater Research & Safe Skill Mode — Zero Disk Scan, Anti-Hang, Anti-Fabrication):**
-> - **Autonomous Web Search, Safe Skills & Offline Python Calc (`--evidence-mode autonomous`)**: Breaks the limitation of judge-only prefetched briefs. Stages 1 & 3 let each seat explore independent public sources, run offline AST-sandboxed Python checks, or consult read-only methodology Skills; Stage 2 blind review disables outbound web search to prevent opponent draft leakage. CLIs auto-route by empirically verified sandbox capabilities: `codex` (`--search` + disabled `shell_tool`/`unified_exec`/`view_image`) and `codebuddy` (`--tools=WebSearch,WebFetch` + disallowed file/shell tools) run in **restricted native web mode**, while CLIs that cannot strip local file tools (e.g., `agy`) stay 0-tool and route through **CoAgents Central Proxy (`research_proxy.py`)** with SSRF firewall and private per-seat dossier feedback.
-> - **Process-Tree Cleanup & Verifiable Citation Audit**: Timeouts force-kill the entire child process tree (`taskkill /T /F` on Windows, `killpg` on POSIX); transient tool errors gracefully degrade to pure-text continuation. Results are hard-truncated and require `[自主检索:S01]` / `[工具验算:T01]` badges, audited in Stage 5 via `workspace.py verify-citations` to catch fabricated claims. Fully backward-compatible with `prefab` (`[预制凭证:PE0X]`) and `closed` modes.
+> **New in v1.0.0 (Empirical Closed-Loop Execution · Dynamic CPU/RAM/GPU Scheduler · Blind Code & Log Review):**
+> - **Dynamic Resource Queue & Watchdog (`scripts/exp_runner.py`, stdlib-only)**: Turn on `实证模式: 闭环实测` (`--empirical-mode empirical`) and CoAgents freezes a read-only `shared_eval/` contract (dataset, optional `repo_dir`, locked `eval.py` & split SHA-256). Each model submits standalone code or a unified patch + `exp_manifest.json`; a single `exp_runner.py run-queue` command handles **multi-GPU exclusive `CUDA_VISIBLE_DEVICES` binding, post-warmup single-GPU co-scheduling, RAM/VRAM queuing, graceful CPU-only fallback**, and a **liveness watchdog** that lets slow heartbeat runs finish while force-killing silent stalled process trees (`status=stalled`, 0 zombies). Outputs a crisp `<=25`-line summary and `--resume` checkpoints.
+> - **Anti-Cheat Sandbox & Anonymous Code/Log Blind Review**: Static scanning + Python runtime `sys.addaudithook` hard-block `.coagents` / `identity_map.json` / canary access, `../` path traversal, recursive CoAgents invocations, and locked eval tampering. In Stage 2, `anonymize.py exp-bundle` strips host paths, usernames, git branches, and model names, bundling **proposal + code diff/script + immutable receipt & actual resource usage** so peers audit data leakage, split swaps, weak baselines, fake hardcoded metrics, silent exceptions, and **performance-per-compute ROI** (calling out 6–10× wasted wall time/GPU-hours).
+> - **Real Badges & Governance Appendix + Direct Model Names**: HTML & Word reports render `[实证日志:R0X]`, `[代码核验:K0X]`, and `[实验失败:F0X]` as colored pill badges (zero backticks), name every model directly in prose (no `Proposal A/B/C` hunting), open with a compact verdict/metrics overview table, and append an auto-generated **Empirical Run Governance & Compute Audit** table.
+> - **Live v1.0.0 Smoke Highlight**: On a locked 420-train / 180-blind-test imbalanced tabular task (`codex: gpt-6-luna`, `codebuddy: deepseek-v4.1-flash`, `codebuddy: hy4std`), blind code review busted a prose-vs-code contradiction ("separate missing branch" vs median imputation), caught deterministic pseudoreplication, exposed a `6.4×` wall-time bloat (`10.34s` vs `1.61s`) for only `+0.0012` F1, and honestly logged `F01`/`F02` schema refusals — grab the desensitized `CoAgents-v1.0-demo-report.html` / `.docx` from the [v1.0.0 Release](https://github.com/zxinwang/CoAgents/releases/tag/v1.0.0).
+> - *Fully backward-compatible with v0.6.0 autonomous web research (`--evidence-mode autonomous`), `prefab` (`[预制凭证:PE0X]`), and `closed` modes.*
 
 > No external CLIs installed yet? Only when fewer than 2 cross-family CLIs are available, CoAgents appends a compact 2-line hint letting you reply `Go` to run in host mode right away, or run `python scripts/probe_env.py --doctor` for one-line CLI install & login commands.
 
@@ -222,11 +226,13 @@ CoAgents/
 │   ├── preview-critique.png
 │   └── preview-charts.png
 ├── scripts/
-│   ├── probe_env.py                       # Environment probe, --doctor, --preset & L2 adapters
-│   ├── workspace.py                       # State machine, atomic writes, L2/L3 dispatch & validators
-│   ├── anonymize.py                       # Private identity map, blind publishing & leak scanner
+│   ├── probe_env.py                       # Environment probe, --doctor (with CPU/RAM/GPU snapshot) & L2 adapters
+│   ├── workspace.py                       # State machine, register-eval, atomic writes & L2/L3 dispatch
+│   ├── exp_runner.py                      # Dynamic CPU/RAM/GPU scheduler, liveness watchdog & security guard
+│   ├── research_proxy.py                  # Sandboxed web search/fetch & AST-safe offline Python calc proxy
+│   ├── anonymize.py                       # Private map, blind code/log exp-bundle & leak scanner
 │   ├── render_charts.py                   # 300 DPI consulting charts & auto debate matrix engine
-│   └── export_report.py                   # Self-contained offline HTML & Word (.docx) exporter
+│   └── export_report.py                   # Self-contained offline HTML & Word (.docx) exporter with badges
 ├── templates/                             # Isolated debater templates & judge-only verdict spec
 ├── references/                            # Channel contracts (adapters.md) & rubric (rubric.md)
 └── examples/                              # 4 desensitized cross-domain showcase cases (MD/HTML/DOCX/PNGs)

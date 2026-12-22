@@ -28,7 +28,7 @@
 > 2. <cli>: <model>
 > 3. <cli>: <model>
 > 轮数: <N> | 模式: <纯裁判 / 常规>
-> 取证模式: 自主联网 / 裁判预制 / 纯闭卷 | Skill: <名称或 none>
+> 取证模式: 自主联网 / 裁判预制 / 纯闭卷 | 实证模式: 关闭 / 闭环实测 | Skill: <名称或 none>
 > ```
 >
 > **请选择下一步（直接回复数字或用自然语言说明）：**
@@ -46,6 +46,7 @@
   - `自主联网`（`--evidence-mode autonomous`）：阶段 1（初稿）与阶段 3（修订）允许辩手各自独立检索公开资料、跑断网 Python 验算或查阅安全只读 Skill，并强制标注 `[自主检索:S0X]`（附精确 URL）或 `[工具验算:T0X]`（附计算摘要）；阶段 2（双盲评审）关闭对外联网，防止对手匿名稿泄露。所有 CLI 按实测隔离能力自动分流至受限原生联网或「点菜代跑」代理模式，物理 0 扫盘。
   - `裁判预制`（`--evidence-mode prefab`）：裁判在阶段 1 启动前冻结 `shared_evidence/evidence_pack.md`（带 `[预制凭证:PE01]` 与 SHA-256），辩手全程断网并字节一致接收共享证据包。
   - `纯闭卷`（`--evidence-mode closed`）：辩手全程断网零工具纯文本对抗。
+- **实证模式（`--empirical-mode empirical`，默认 `off`）**：开启 `闭环实测` 后，阶段 1 前通过 `workspace.py register-eval D` 冻结只读 `shared_eval/`（`dataset_dir`、可选 `repo_dir`、`python_exe`、锁定评测脚本与划分清单 SHA-256）。阶段 1/3 按「提交代码与 `exp_manifest.json` → `exp_runner.py run-queue D --round <r>` 动态调度实跑 → 私密回填 ≤4,500 字回执摘要写稿」闭环执行；阶段 2 自动随匿名提案打包匿名代码与不可篡改回执日志。
 - **Skill（`shared_skills/`，默认 `none`）**：仅从 `probe_env.py --list-skills` 过滤后的安全只读方法论清单中授权（自动排除 `CoAgents`、`research-debate` 与写盘/发布/发消息/命令执行类 Skill），以 ≤1,500–2,000 字符精简只读卡片注入阶段 1 与阶段 3，辩手自主决定是否采纳且**绝不执行本地脚本**。
 
 **条件触发提示（仅当可用外部 CLI 为 0 个或无法组成跨模型家族配阵时追加，已有完整异构环境时不显示）：**

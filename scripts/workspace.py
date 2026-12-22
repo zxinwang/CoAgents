@@ -29,6 +29,11 @@ EVIDENCE_MODE_LABELS = {
     "prefab": "裁判预制",
     "closed": "纯闭卷",
 }
+EMPIRICAL_MODES = ("off", "empirical")
+EMPIRICAL_MODE_LABELS = {
+    "off": "关闭",
+    "empirical": "闭环实测",
+}
 DEFAULT_MAX_TOOL_CALLS = 4
 DEFAULT_TOOL_TIMEOUT = 20
 MAX_CRITIQUES_PER_REVIEW = 6
@@ -51,6 +56,9 @@ RECEIPT = re.compile(r"\[已核实:([A-Za-z0-9_-]+)\]")
 PREFAB_RECEIPT = re.compile(r"\[预制凭证:(PE\d{2,})\]")
 AUTO_SEARCH_RECEIPT = re.compile(r"\[自主检索:(S\d{2,})\]")
 TOOL_CALC_RECEIPT = re.compile(r"\[工具验算:(T\d{2,})\]")
+EMP_LOG_RECEIPT = re.compile(r"\[实证日志:(R\d{2,})\]")
+CODE_CHECK_RECEIPT = re.compile(r"\[代码核验:(K\d{2,})\]")
+EXP_FAIL_RECEIPT = re.compile(r"\[实验失败:(F\d{2,})\]")
 STATIC_SKILL_AUDIT_LINE = re.compile(
     r"^[ \t]*(?:>[ \t]*)?(?:[-*][ \t]+)?(?:\*\*|__)?本轮采纳静态[ \t]*Skill(?:\*\*|__)?[ \t]*[：:][^\n]*",
     re.I | re.M)
@@ -255,6 +263,8 @@ def roster_config(args):
     require(args.skill_policy != "required" or skill_paths, "required policy needs a Skill path")
     evidence_mode = getattr(args, "evidence_mode", "autonomous")
     require(evidence_mode in EVIDENCE_MODES, "evidence-mode must be autonomous, prefab, or closed")
+    empirical_mode = getattr(args, "empirical_mode", "off")
+    require(empirical_mode in EMPIRICAL_MODES, "empirical-mode must be off or empirical")
     max_tool_calls = getattr(args, "max_tool_calls", DEFAULT_MAX_TOOL_CALLS)
     require(1 <= max_tool_calls <= 8, "max-tool-calls must be 1–8")
     tool_timeout = getattr(args, "tool_timeout", DEFAULT_TOOL_TIMEOUT)
@@ -265,7 +275,8 @@ def roster_config(args):
         "channels": {key: channels.get(key, "L1") for key in participants},
         "display": {key: displays.get(key, key) for key in participants},
         "model_sources": sources, "pure_judge": args.pure_judge, "l2": l2,
-        "evidence_mode": evidence_mode, "max_tool_calls": max_tool_calls, "tool_timeout": tool_timeout,
+        "evidence_mode": evidence_mode, "empirical_mode": empirical_mode,
+        "max_tool_calls": max_tool_calls, "tool_timeout": tool_timeout,
     }
 
 
@@ -295,6 +306,8 @@ def init(args):
         "review_assignments": {}, "evidence": {},
         "evidence_pack": None, "evidence_pack_sha256": None,
         "static_skills": None, "static_skills_sha256": None,
+        "eval_spec": None, "eval_spec_sha256": None,
+        "exp_receipts": {},
         "research_receipts": {},
     }
     publish_json(root / "state.json", state)
@@ -385,8 +398,15 @@ def prepare(root, state, _args):
             source = config["model_sources"].get(key, "外部宿主")
             print(f"{index}. L3: {source}")
     print(f"轮数: {config['max_rounds']} | 模式: {mode_label}")
-    print(f"取证模式: {ev_label} | Skill: {skill_label}")
+    emp_mode = config.get("empirical_mode", "off")
+    emp_label = EMPIRICAL_MODE_LABELS.get(emp_mode, "关闭")
+    if emp_mode == "empirical":
+        emp_label = "闭环实测（已冻结 shared_eval）" if state.get("eval_spec_sha256") else "闭环实测（确认后冻结 shared_eval）"
+    print(f"取证模式: {ev_label} | 实证模式: {emp_label} | Skill: {skill_label}")
     print("```")
+    if emp_mode == "empirical":
+        print("> 实证闭环说明：阶段 1 前须经 `workspace.py register-eval D` 冻结只读 `shared_eval/`；"
+              "各席先提交代码与 `exp_manifest.json`，再由 `exp_runner.py run-queue` 动态调度实跑并回填真实日志回执。")
     print("\n> 取证模式可选：`自主联网`（默认：阶段 1/3 辩手独立检索与离线验算、阶段 2 盲审禁外网）/ `裁判预制` / `纯闭卷`。")
     if ev_mode == "autonomous":
         from probe_env import cli_research_capability
@@ -439,7 +459,23 @@ def _collect_research_receipt_summary(state):
         search_ids.update(rec.get("search_ids") or [])
         calc_ids.update(rec.get("calc_ids") or [])
         native_web_calls += int(rec.get("native_web_calls") or 0)
-    return {"search_ids": search_ids, "calc_ids": calc_ids, "native_web_calls": native_web_calls}
+    emp_log_ids = set()
+    code_check_ids = set()
+    exp_fail_ids = set()
+    for rid, rec in (state.get("exp_receipts") or {}).items():
+        if not isinstance(rec, dict):
+            continue
+        status = rec.get("status", "")
+        if rid.startswith("R") and status in {"completed", "reused"}:
+            emp_log_ids.add(rid)
+        elif rid.startswith("K") and status == "code_verified":
+            code_check_ids.add(rid)
+        elif rid.startswith("F"):
+            exp_fail_ids.add(rid)
+    return {
+        "search_ids": search_ids, "calc_ids": calc_ids, "native_web_calls": native_web_calls,
+        "emp_log_ids": emp_log_ids, "code_check_ids": code_check_ids, "exp_fail_ids": exp_fail_ids,
+    }
 
 
 def evidence_warnings(body, evidence, evidence_pack=None, research_receipts=None):
@@ -448,6 +484,9 @@ def evidence_warnings(body, evidence, evidence_pack=None, research_receipts=None
     res = research_receipts or {}
     valid_search_ids = set(res.get("search_ids") or [])
     valid_calc_ids = set(res.get("calc_ids") or [])
+    valid_emp_ids = set(res.get("emp_log_ids") or [])
+    valid_code_ids = set(res.get("code_check_ids") or [])
+    valid_fail_ids = set(res.get("exp_fail_ids") or [])
     native_web_calls = int(res.get("native_web_calls") or 0)
     for line_no, line in enumerate(body.splitlines(), 1):
         cited_prefab = PREFAB_RECEIPT.findall(line)
@@ -471,7 +510,23 @@ def evidence_warnings(body, evidence, evidence_pack=None, research_receipts=None
                 valid_calc = True
             else:
                 warnings.append(f"line {line_no}: unverified or fabricated tool calc receipt: {t_id}")
-        if "[待实证]" in line or "[未复核]" in line or valid_prefab or valid_auto or valid_calc:
+        valid_emp = False
+        for r_id in EMP_LOG_RECEIPT.findall(line):
+            if r_id in valid_emp_ids:
+                valid_emp = True
+            else:
+                warnings.append(f"line {line_no}: unverified or fabricated empirical log receipt: {r_id}")
+        for k_id in CODE_CHECK_RECEIPT.findall(line):
+            if k_id in valid_code_ids:
+                valid_emp = True
+            else:
+                warnings.append(f"line {line_no}: unverified or fabricated code check receipt: {k_id}")
+        for f_id in EXP_FAIL_RECEIPT.findall(line):
+            if f_id in valid_fail_ids:
+                valid_emp = True
+            else:
+                warnings.append(f"line {line_no}: unverified or fabricated experiment failure receipt: {f_id}")
+        if "[待实证]" in line or "[未复核]" in line or valid_prefab or valid_auto or valid_calc or valid_emp:
             continue
         proofs = [evidence[key] for key in RECEIPT.findall(line) if key in evidence]
         for citation in CITATION.findall(line):
@@ -505,8 +560,9 @@ def inspect_artifact(root, state, relative, kind):
     path = inside(root, relative)
     relative = path.relative_to(root).as_posix()
     require(relative in {"brief.md", "final/final.md",
-                         "shared_evidence/evidence_pack.md", "shared_evidence/manifest.json"} or
-            (re.fullmatch(r"(?:round_0[0-6]|handoff|shared_skills)/.+", relative)
+                         "shared_evidence/evidence_pack.md", "shared_evidence/manifest.json",
+                         "shared_eval/eval_spec.json", "shared_eval/manifest.json"} or
+            (re.fullmatch(r"(?:round_0[0-6]|handoff|shared_skills|shared_eval)/.+", relative)
              and path.suffix.lower() in {".md", ".json", ".txt"}),
             "artifact must be a debate document")
     with path.open("rb") as stream:
@@ -617,7 +673,7 @@ def status(root, state, args):
 
 def make_dir(root, state, args):
     require(not state["closed"], "debate is closed")
-    require(re.fullmatch(r"(?:round_0[0-6]|handoff|final|private|shared_evidence|shared_skills)"
+    require(re.fullmatch(r"(?:round_0[0-6]|handoff|final|private|shared_evidence|shared_skills|shared_eval)"
                          r"(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)*", args.path),
             "use a permitted runtime directory")
     target = inside(root, args.path)
@@ -751,9 +807,9 @@ def validate_deliverable(root, state, task, kind, body):
             require(any(title == flag and content for title, content in sections),
                     f"report needs a populated section: {flag}")
         top = re.sub(r"(?s)^---[ \t]*\n.*?\n---[ \t]*\n", "", body, count=1).lstrip()
-        top = re.sub(r"^(?:[ \t]*(?:>[ \t]*)?(?:[-*][ \t]+)?(?:\*\*|__)?本轮采纳静态[ \t]*Skill(?:\*\*|__)?[ \t]*[：:][^\n]*\n)+", "", top, count=1, flags=re.I).lstrip()
+        top = re.sub(r"^(?:[ \t]*(?:>[ \t]*)?(?:[-*][ \t]+)?(?:\*\*|__)?本轮采纳(?:的)?静态[ \t]*Skill(?:\*\*|__)?[ \t]*[：:][^\n]*\n)+", "", top, count=1, flags=re.I).lstrip()
         top = re.sub(r"^#[ \t]+[^\n]*\n", "", top, count=1).lstrip()
-        top = re.sub(r"^(?:[ \t]*(?:>[ \t]*)?(?:[-*][ \t]+)?(?:\*\*|__)?本轮采纳静态[ \t]*Skill(?:\*\*|__)?[ \t]*[：:][^\n]*\n)+", "", top, count=1, flags=re.I).lstrip()
+        top = re.sub(r"^(?:[ \t]*(?:>[ \t]*)?(?:[-*][ \t]+)?(?:\*\*|__)?本轮采纳(?:的)?静态[ \t]*Skill(?:\*\*|__)?[ \t]*[：:][^\n]*\n)+", "", top, count=1, flags=re.I).lstrip()
         summary = re.match(
             r"^(?:#{1,6}[ \t]+)?(?:\*\*|__)?(?:结构化核心摘要|核心摘要|摘要)"
             r"(?:\*\*|__)?[ \t]*(?:[：:](?:\*\*|__)?[ \t]*|\n)", top)
@@ -1045,6 +1101,120 @@ def register_static_skills(root, state, args):
     emit(state["static_skills"])
 
 
+def register_eval(root, state, args):
+    """Freeze read-only empirical evaluation specification and SHA-256 locks into shared_eval/."""
+    require(before_stage1_dispatch(state),
+            "eval spec must be frozen before stage 1 tasks are dispatched")
+    require(not state.get("eval_spec_sha256"), "eval spec is already frozen and read-only")
+    frozen_at = now()
+    eval_dir = inside(root, "shared_eval")
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    locked_files = {}
+
+    def _lock_one(label, src_path, snap_name):
+        resolved = ensure_safe_readonly_source(root, src_path)
+        raw = resolved.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        snap_rel = f"shared_eval/{snap_name}"
+        publish_once(inside(root, snap_rel), raw)
+        locked_files[label] = {
+            "original_path": str(resolved),
+            "snapshot_rel": snap_rel,
+            "sha256": digest,
+            "bytes": len(raw),
+            "frozen_at": frozen_at,
+        }
+        return resolved, snap_rel, digest
+
+    eval_script_abs = ""
+    eval_snapshot_abs = ""
+    if args.eval_script:
+        resolved, snap_rel, _ = _lock_one("eval_script", args.eval_script, "eval_script_locked.py")
+        eval_script_abs = str(resolved)
+        eval_snapshot_abs = str(inside(root, snap_rel))
+
+    split_abs = ""
+    split_snapshot_abs = ""
+    if args.split_manifest:
+        ext = Path(args.split_manifest).suffix or ".csv"
+        resolved, snap_rel, _ = _lock_one("split_manifest", args.split_manifest, f"split_manifest_locked{ext}")
+        split_abs = str(resolved)
+        split_snapshot_abs = str(inside(root, snap_rel))
+
+    for idx, extra_file in enumerate(args.lock_file, 1):
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(extra_file).name) or f"lock_{idx}"
+        _lock_one(f"lock_{idx}_{safe_name}", extra_file, f"locked_{idx}_{safe_name}")
+
+    dataset_dir = ""
+    if args.dataset_dir:
+        ds_resolved = Path(args.dataset_dir).expanduser().resolve()
+        require(ds_resolved.is_dir(), f"dataset_dir does not exist: {args.dataset_dir}")
+        dataset_dir = str(ds_resolved)
+
+    repo_dir = ""
+    if args.repo_dir:
+        rp_resolved = Path(args.repo_dir).expanduser().resolve()
+        require(rp_resolved.is_dir(), f"repo_dir does not exist: {args.repo_dir}")
+        repo_dir = str(rp_resolved)
+
+    python_exe = str(Path(args.python_exe).expanduser().resolve()) if args.python_exe else sys.executable
+    require(Path(python_exe).is_file(), f"python_exe does not exist: {python_exe}")
+
+    eval_spec = {
+        "schema": 1,
+        "frozen_at": frozen_at,
+        "dataset_dir": dataset_dir,
+        "repo_dir": repo_dir,
+        "python_exe": python_exe,
+        "eval_script": eval_script_abs,
+        "eval_snapshot_abs": eval_snapshot_abs,
+        "eval_args": list(args.eval_arg or []),
+        "split_manifest": split_abs,
+        "split_manifest_snapshot_abs": split_snapshot_abs,
+        "primary_metric": (args.primary_metric or "").strip(),
+        "metric_direction": args.metric_direction,
+        "default_wall_timeout": int(args.max_wall_seconds),
+        "default_idle_timeout": int(args.idle_timeout_seconds),
+        "warmup_seconds": float(args.warmup_seconds),
+        "min_free_ram_mb": int(args.min_free_ram_mb),
+        "min_free_vram_mb": int(args.min_free_vram_mb),
+        "locked_files": locked_files,
+        "notes": (args.notes or "").strip()[:800],
+    }
+    spec_rel = "shared_eval/eval_spec.json"
+    spec_bytes = (json.dumps(eval_spec, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    publish_once(inside(root, spec_rel), spec_bytes)
+    spec_sha = hashlib.sha256(spec_bytes).hexdigest()
+
+    manifest = {
+        "schema": 1,
+        "frozen_at": frozen_at,
+        "eval_spec_sha256": spec_sha,
+        "locked_files": locked_files,
+    }
+    manifest_rel = "shared_eval/manifest.json"
+    manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    publish_once(inside(root, manifest_rel), manifest_bytes)
+
+    register(state, "eval_spec", inspect_artifact(root, state, spec_rel, "generic"))
+    register(state, "eval_manifest", inspect_artifact(root, state, manifest_rel, "generic"))
+    state["config"]["empirical_mode"] = "empirical"
+    state["eval_spec_sha256"] = spec_sha
+    state["eval_spec"] = {
+        "path": spec_rel,
+        "manifest": manifest_rel,
+        "sha256": spec_sha,
+        "frozen_at": frozen_at,
+        "primary_metric": eval_spec["primary_metric"],
+        "metric_direction": eval_spec["metric_direction"],
+        "has_repo_dir": bool(repo_dir),
+        "has_dataset_dir": bool(dataset_dir),
+        "locked_count": len(locked_files),
+    }
+    commit(root, state, "eval_spec", sha256=spec_sha, locked_count=len(locked_files))
+    emit(state["eval_spec"])
+
+
 def frozen_evidence_pack_sections(root, state):
     expected = state.get("evidence_pack_sha256")
     if not expected:
@@ -1163,6 +1333,13 @@ def packet_text(root, state, task, *, l2=False, extra_sections=None,
             instruction += " 如提案引用 [预制凭证:PE0X]，请对照预制证据包核查是否准确引用或曲解。"
         inputs = [("匿名提案", published_text(root, state, relative))]
         inputs.extend(frozen_evidence_pack_sections(root, state))
+        if state["config"].get("empirical_mode") == "empirical" and state.get("exp_receipts"):
+            from anonymize import build_exp_blind_bundle
+            exp_round = max(0, task["round"] - 1)
+            bundle_md = build_exp_blind_bundle(root, state, task["target"], round_num=exp_round, stage2_round=task["round"])
+            if bundle_md:
+                instruction += " 请同步审计下列匿名代码与不可篡改原始实验日志（重点核查数据泄露、偷换划分、弱基线、硬编码假指标、代码 Bug、静默异常及性能—算力投入产出比）。"
+                inputs.append(("匿名代码与不可篡改实验回执（双盲审计材料）", bundle_md))
     else:
         original_stage = 1 if task["round"] == 1 else 3
         previous = next(entry for entry in state["tasks"].values()
@@ -1177,10 +1354,16 @@ def packet_text(root, state, task, *, l2=False, extra_sections=None,
                        "\n依序输出两个精确分隔行：<!-- COAGENTS:RESPONSE --> 和 <!-- COAGENTS:REVISION -->。"
                        "每个分隔行后放对应全文。分隔行前不加文字。")
         inputs = [("你自己的上一版全文", published_text(root, state, old_report))]
+        expected_ids = []
         for review_id in reviews_for(state, participant):
             path = f"round_{task['round']:02d}/reviews_blind/{alias}/{review_id}.md"
-            inputs.append((review_id, published_text(root, state, path)))
+            rtext = published_text(root, state, path)
+            inputs.append((review_id, rtext))
+            expected_ids.extend(f"{review_id} / {m[1]}" for m in REVIEW_HEADING.finditer(rtext))
         require(len(inputs) > 1, "publish all anonymous feedback before creating the revision packet")
+        if expected_ids:
+            instruction += (f"\n本轮必须且仅能覆盖以下 {len(expected_ids)} 个精确编号（严禁多写或漏写）："
+                            + "、".join(expected_ids) + "。")
         inputs.extend(frozen_evidence_pack_sections(root, state))
         inputs.extend(frozen_static_skills_sections(root, state))
     if not extra_sections:
@@ -1426,6 +1609,9 @@ def advance(root, state, args):
         if inside(root, "shared_skills/manifest.json").is_file():
             require(bool(state.get("static_skills_sha256")),
                     "shared_skills/manifest.json exists but is not frozen; run register-static-skills first")
+        if inside(root, "shared_eval/eval_spec.json").is_file():
+            require(bool(state.get("eval_spec_sha256")),
+                    "shared_eval/eval_spec.json exists but is not frozen; run register-eval first")
         record = inspect_artifact(root, state, "brief.md", "generic")
         register(state, "brief", record)
         state["confirmed"] = True
@@ -1504,11 +1690,83 @@ def _proposal_urls_for_stage2(root, state, task):
     return [m.rstrip(".,;:!?，。；：！？）】") for m in re.findall(r"https?://[^\s<>\"')\]，。；：！？、）】」』]+", body)]
 
 
+def _empirical_code_packet(root, state, task):
+    """Build Stage 1a / 3a headless code & exp_manifest.json submission prompt."""
+    spec = read_json(inside(root, "shared_eval/eval_spec.json"))
+    brief = published_text(root, state, "brief.md")
+    schema_desc = {
+        "mode": "script (或 patch 若提供 repo_dir；阶段 3 可填 reuse_previous 跳过无必要重跑)",
+        "entrypoint": "experiment.py",
+        "args": [],
+        "requires_gpu": False,
+        "gpu_count": 0,
+        "exclusive_gpu": False,
+        "estimated_vram_mb": 0,
+        "estimated_ram_mb": 256,
+        "cpu_threads": 2,
+        "max_wall_seconds": min(300, int(spec.get("default_wall_timeout", 1800))),
+        "idle_timeout_seconds": min(120, int(spec.get("default_idle_timeout", 180))),
+        "description": "一句话说明本最小验证实验的方法与对照",
+        "expected_metrics": [spec["primary_metric"]] if spec.get("primary_metric") else ["score"],
+    }
+    env_doc = (
+        "运行期环境变量（由 exp_runner.py 自动注入，严禁访问 .coagents / private / identity_map.json / ../ 越界路径或递归调用 CoAgents）：\n"
+        f"- `COAGENTS_DATASET_DIR`: 只读数据目录（{'已配置' if spec.get('dataset_dir') else '无'}）\n"
+        f"- `COAGENTS_SPLIT_MANIFEST`: 只读锁定划分文件（{'已配置' if spec.get('split_manifest') else '无'}）\n"
+        "- `COAGENTS_OUTPUT_DIR`: 本作业独占输出目录（请将预测结果写入 `COAGENTS_PRED_PATH` 即 `predictions.csv` 或 `metrics.json`）\n"
+        f"- 锁定评测主指标：`{spec.get('primary_metric') or '由 eval.py 输出'}`（方向：`{spec.get('metric_direction', 'max')}`）\n"
+        f"- `repo_dir` 可用（支持统一补丁 `patch` 模式）：{'是' if spec.get('repo_dir') else '否（请用独立脚本 script 模式）'}\n"
+    )
+    if spec.get("notes"):
+        env_doc += f"- 实验补充契约：{spec['notes']}\n"
+    if spec.get("eval_snapshot_abs"):
+        try:
+            eval_src = Path(spec["eval_snapshot_abs"]).read_text(encoding="utf-8-sig", errors="replace")[:2500]
+            eval_src = re.sub(r"[A-Za-z]:\\+[^\s'\"`<>|()]+", "<LOCKED_PATH>", eval_src)
+            eval_src = re.sub(r"[A-Za-z]:/+[^\s'\"`<>|()]+", "<LOCKED_PATH>", eval_src)
+            env_doc += "\n### 锁定评测脚本接口参考（只读，跑完后由调度器自动调用）\n```python\n" + eval_src + "\n```\n"
+        except OSError:
+            pass
+    parts = [
+        "# CoAgents 实证代码与资源申报任务（无头隔离模式）",
+        ("请根据任务书与锁定评测契约，设计并输出你本席的最小验证实验方案。\n"
+         "本轮**不要**写完整长篇报告，**仅**依序输出两个精确标记块（不要调用任何本地工具）：\n"
+         "1. `<!-- COAGENTS:EXP_MANIFEST -->` 内含一个 JSON 代码块；\n"
+         "2. `<!-- COAGENTS:EXP_CODE -->`（或 `<!-- COAGENTS:EXP_PATCH -->`）内含可直接在隔离沙箱运行的 Python 脚本或统一补丁（若阶段 3 选 `reuse_previous` 可省略代码）。\n"
+         "严格要求：必须打印简要关键日志；严禁硬编码假指标、严禁泄露或偷换划分、严禁吞错（except: pass）、严禁读写任何私有目录。"),
+        f"## `exp_manifest.json` 模板\n```json\n{json.dumps(schema_desc, ensure_ascii=False, indent=2)}\n```",
+        f"## 锁定评测契约\n\n{env_doc}",
+        f"## 共同任务书\n\n{brief}",
+    ]
+    if task["stage"] == 3:
+        prev_stage = 1 if task["round"] == 1 else 3
+        previous = next((e for e in state["tasks"].values()
+                         if e["stage"] == prev_stage and e["round"] == task["round"] - 1
+                         and e["participant"] == task["participant"] and e["status"] == "completed"), None)
+        if previous:
+            old_report = next(state["paths"][lbl]["path"] for lbl in previous["paths"]
+                              if state["paths"][lbl]["kind"] == "report")
+            parts.append("## 你自己的上一版全文\n\n" + published_text(root, state, old_report))
+        alias = proposal_for(root, task["participant"])
+        for review_id in reviews_for(state, task["participant"]):
+            rpath = f"round_{task['round']:02d}/reviews_blind/{alias}/{review_id}.md"
+            parts.append(f"## 匿名评审 {review_id}\n\n" + published_text(root, state, rpath))
+        prev_recs = [r for r in (state.get("exp_receipts") or {}).values()
+                     if r.get("participant") == task["participant"] and r.get("receipt_id", "").startswith(("R", "F"))]
+        if prev_recs:
+            from exp_runner import format_seat_exp_dossier
+            prev_recs.sort(key=lambda r: (r.get("round", 0), r.get("finished_at", "")))
+            parts.append("## 你上一轮的真实实验回执\n\n" + format_seat_exp_dossier(root, [prev_recs[-1]]))
+        parts.append("提示：若盲审未指出影响实验结论的代码缺陷且无需重跑，可将 `mode` 设为 `\"reuse_previous\"` 节约算力；若需修复 Bug、消融或改进方案，请提交修订后的完整脚本/补丁。")
+    return ("\n\n".join(parts).rstrip() + "\n").encode("utf-8")
+
+
 def run_l2(root, args):
     from probe_env import SecurityViolationError, cli_research_capability, complete_l2_with_audit
     from research_proxy import execute_tool_requests, format_private_dossier, parse_tool_request
 
     state_path = inside(root, "state.json")
+    phase = getattr(args, "phase", "auto")
     with judge_lock(root, wait=5):
         state = read_json(state_path)
         task = state["tasks"].get(args.id)
@@ -1516,12 +1774,83 @@ def run_l2(root, args):
                 and task["status"] in {"pending", "failed"} and not task.get("skipped")
                 and (task["stage"], task["round"]) == (state["stage"], state["round"]),
                 "expected an active pending/failed L2 task in a confirmed debate")
-        require(task["auto_attempts"] < 2 or args.decision == "retry",
+        require(task["auto_attempts"] < 2 or args.decision == "retry" or phase in {"code", "write"},
                 "automatic retry exhausted; obtain user decision first")
         binding = state["config"].get("l2", {}).get(task["participant"])
         entry = l2_entry(root, binding)
         timeout = args.timeout if args.timeout is not None else binding.get("timeout", DEFAULT_L2_TIMEOUT)
         require(1 <= timeout <= 900, "timeout must be 1–900 seconds")
+        emp_mode = state["config"].get("empirical_mode", "off")
+        is_emp_stage = (emp_mode == "empirical" and task["stage"] in {1, 3})
+        if is_emp_stage:
+            require(bool(state.get("eval_spec_sha256")),
+                    "empirical mode requires `workspace.py register-eval D` before dispatching stage 1/3 tasks")
+        exp_round = 0 if task["stage"] == 1 else task["round"]
+        seat_exp_recs = [
+            r for r in (state.get("exp_receipts") or {}).values()
+            if r.get("participant") == task["participant"]
+            and r.get("round") == exp_round
+            and r.get("receipt_id", "").startswith(("R", "F"))
+            and r.get("status") in {"completed", "reused", "failed", "stalled", "timeout", "security_blocked", "tampered", "resource_exceeded", "no_gpu"}
+        ]
+        if is_emp_stage and phase == "auto":
+            phase = "write" if seat_exp_recs else "code"
+        if is_emp_stage and phase == "write":
+            require(bool(seat_exp_recs),
+                    f"no sealed experiment receipt for {task['participant']} in round {exp_round}; "
+                    f"run `--phase code` and `exp_runner.py run-queue D --round {exp_round}` first")
+
+        if is_emp_stage and phase == "code":
+            code_attempt = int((task.get("exp") or {}).get("code_attempt", 0)) + 1
+            code_packet = _empirical_code_packet(root, state, task)
+            sub_base = f"round_{exp_round:02d}/l2_code_inputs/{task['route']}-c{code_attempt}.md"
+            publish_once(inside(root, sub_base), code_packet)
+            task_participant = task["participant"]
+            task_route = task["route"]
+        else:
+            code_attempt = 0
+            task_participant = task["participant"]
+            task_route = task["route"]
+
+    if is_emp_stage and phase == "code":
+        from exp_runner import enqueue_submission, parse_exp_submission
+        with tempfile.TemporaryDirectory(prefix="coagents-l2-code-") as isolated:
+            response, thread, _ = complete_l2_with_audit(
+                entry, binding["model"], sub_base, code_packet, isolated, timeout, web_mode="off",
+            )
+        raw_out_rel = f"round_{exp_round:02d}/l2_code_results/{task_route}-c{code_attempt}.md"
+        publish_once(inside(root, raw_out_rel), response.encode("utf-8"))
+        manifest, code_kind, code_text = parse_exp_submission(response)
+        if manifest.get("reuse_previous") is not True and manifest.get("mode") != "reuse_previous":
+            manifest["mode"] = code_kind
+        item, violations = enqueue_submission(
+            root, exp_round,
+            job_key=f"{task_route}",
+            participant=task_participant,
+            route=task_route,
+            manifest=manifest,
+            code_text=code_text,
+        )
+        with judge_lock(root, wait=5):
+            state = read_json(state_path)
+            t = state["tasks"][args.id]
+            t["exp"] = {
+                "phase": "queued" if not violations else "security_blocked",
+                "code_attempt": code_attempt,
+                "exp_round": exp_round,
+                "job_key": item["job_key"],
+                "submission_dir": item["submission_dir"],
+                "code_receipt_id": item.get("code_receipt_id"),
+                "violations": violations,
+                "thread_id": thread,
+            }
+            commit(root, state, "exp_code_submitted", task=args.id, round=exp_round, blocked=bool(violations))
+        emit({"task": args.id, "phase": t["exp"]["phase"], **t["exp"], "code_sha256": item.get("code_sha256", "")})
+        return 0
+
+    with judge_lock(root, wait=5):
+        state = read_json(state_path)
+        task = state["tasks"].get(args.id)
         ev_mode = state["config"].get("evidence_mode", "closed")
         max_tool_calls = state["config"].get("max_tool_calls", DEFAULT_MAX_TOOL_CALLS)
         tool_timeout = state["config"].get("tool_timeout", DEFAULT_TOOL_TIMEOUT)
@@ -1541,7 +1870,14 @@ def run_l2(root, args):
         stem = f"{task['route']}-a{attempt}"
         source = f"{base}/l2_inputs/{stem}.md"
         result_path = f"{base}/l2_results/{stem}.md"
-        packet = packet_text(root, state, task, l2=True,
+        extra_sections = None
+        if is_emp_stage and phase == "write":
+            from exp_runner import format_seat_exp_dossier
+            code_rid = (task.get("exp") or {}).get("code_receipt_id")
+            seat_exp_recs.sort(key=lambda r: r.get("finished_at", ""))
+            dossier = format_seat_exp_dossier(root, [seat_exp_recs[-1]], code_receipt_id=code_rid)
+            extra_sections = [("本席真实实验回执与压缩日志摘要（强制据实引用 [实证日志:R0X] / [代码核验:K0X] / [实验失败:F0X]）", dossier)]
+        packet = packet_text(root, state, task, l2=True, extra_sections=extra_sections,
                              seat_web_mode=seat_web_mode, allow_proxy_request=proxy_allowed)
         publish_once(inside(root, source), packet)
         register(state, stem + "-input", inspect_artifact(root, state, source, "generic"))
@@ -1717,12 +2053,38 @@ def verify_citations(root, state, _args):
                     "backed_by_receipt": backed, "snippet": line.strip()[:180],
                 }
                 (cited_items if backed else unbacked).append(item)
+            for rid in EMP_LOG_RECEIPT.findall(line):
+                backed = rid in receipt_summary["emp_log_ids"]
+                item = {
+                    "artifact": entry["path"], "line": line_no, "badge": f"[实证日志:{rid}]",
+                    "backed_by_receipt": backed, "snippet": line.strip()[:180],
+                }
+                (cited_items if backed else unbacked).append(item)
+            for kid in CODE_CHECK_RECEIPT.findall(line):
+                backed = kid in receipt_summary["code_check_ids"]
+                item = {
+                    "artifact": entry["path"], "line": line_no, "badge": f"[代码核验:{kid}]",
+                    "backed_by_receipt": backed, "snippet": line.strip()[:180],
+                }
+                (cited_items if backed else unbacked).append(item)
+            for fid in EXP_FAIL_RECEIPT.findall(line):
+                backed = fid in receipt_summary["exp_fail_ids"]
+                item = {
+                    "artifact": entry["path"], "line": line_no, "badge": f"[实验失败:{fid}]",
+                    "backed_by_receipt": backed, "snippet": line.strip()[:180],
+                }
+                (cited_items if backed else unbacked).append(item)
     emit({
         "evidence_mode": state["config"].get("evidence_mode", "closed"),
+        "empirical_mode": state["config"].get("empirical_mode", "off"),
         "recorded_tasks": len(state.get("research_receipts") or {}),
+        "exp_receipts_count": len(state.get("exp_receipts") or {}),
         "native_web_calls_total": receipt_summary["native_web_calls"],
         "proxy_search_ids": sorted(receipt_summary["search_ids"]),
         "proxy_calc_ids": sorted(receipt_summary["calc_ids"]),
+        "emp_log_ids": sorted(receipt_summary["emp_log_ids"]),
+        "code_check_ids": sorted(receipt_summary["code_check_ids"]),
+        "exp_fail_ids": sorted(receipt_summary["exp_fail_ids"]),
         "backed_citations": cited_items,
         "unbacked_or_fabricated": unbacked,
     })
@@ -1736,7 +2098,8 @@ def main():
     setup.add_argument("--slug", required=True)
     for command in ("configure", "prepare", "status", "validate", "mkdir", "task", "handoff",
                     "exclude", "advance", "evidence", "run-l2",
-                    "register-evidence-pack", "register-static-skills", "verify-citations"):
+                    "register-evidence-pack", "register-static-skills", "register-eval",
+                    "verify-citations"):
         commands.add_parser(command).add_argument("debate", type=Path)
     for roster in (setup, commands.choices["configure"]):
         roster.add_argument("--participant", action="append", required=True)
@@ -1753,6 +2116,8 @@ def main():
         roster.add_argument("--skill", action="append", default=[])
         roster.add_argument("--evidence-mode", choices=EVIDENCE_MODES, default="autonomous",
                             help="autonomous (自主联网), prefab (裁判预制), or closed (纯闭卷)")
+        roster.add_argument("--empirical-mode", choices=EMPIRICAL_MODES, default="off",
+                            help="off or empirical (闭环实测)")
         roster.add_argument("--max-tool-calls", type=int, default=DEFAULT_MAX_TOOL_CALLS,
                             help="per-seat per-round autonomous research/tool cap (1–8)")
         roster.add_argument("--tool-timeout", type=int, default=DEFAULT_TOOL_TIMEOUT,
@@ -1764,6 +2129,8 @@ def main():
     run.add_argument("id")
     run.add_argument("--timeout", type=int, help="override this attempt’s configured timeout")
     run.add_argument("--decision", choices=("retry",))
+    run.add_argument("--phase", choices=("auto", "code", "write"), default="auto",
+                     help="for empirical mode stage 1/3: code submission (1a/3a) or report writing (1b/3b)")
     evidence = commands.choices["evidence"]
     evidence.add_argument("id")
     evidence.add_argument("--source", required=True)
@@ -1780,6 +2147,22 @@ def main():
                            help="pre-distilled read-only markdown card (<=2000 chars) to freeze under shared_skills/")
     st_skills.add_argument("--max-chars", type=int, default=STATIC_CARD_DEFAULT_MAX_CHARS,
                            help=f"hard character cap per distilled card ({STATIC_CARD_MIN_CHARS}-{STATIC_CARD_HARD_MAX_CHARS})")
+    reg_eval = commands.choices["register-eval"]
+    reg_eval.add_argument("--dataset-dir", type=Path, help="read-only dataset directory")
+    reg_eval.add_argument("--repo-dir", type=Path, help="optional read-only repo directory for patch mode")
+    reg_eval.add_argument("--python-exe", type=Path, help="Python interpreter used to run experiments & eval")
+    reg_eval.add_argument("--eval-script", type=Path, help="locked evaluation script (eval.py) to snapshot and SHA-256 lock")
+    reg_eval.add_argument("--eval-arg", action="append", default=[], help="optional extra argument for eval script")
+    reg_eval.add_argument("--split-manifest", type=Path, help="locked split CSV/JSON manifest to snapshot and SHA-256 lock")
+    reg_eval.add_argument("--lock-file", action="append", default=[], type=Path, help="additional read-only files to lock")
+    reg_eval.add_argument("--primary-metric", default="", help="primary metric key emitted by eval script")
+    reg_eval.add_argument("--metric-direction", choices=("max", "min"), default="max")
+    reg_eval.add_argument("--max-wall-seconds", type=int, default=1800)
+    reg_eval.add_argument("--idle-timeout-seconds", type=int, default=180)
+    reg_eval.add_argument("--warmup-seconds", type=float, default=8.0)
+    reg_eval.add_argument("--min-free-ram-mb", type=int, default=512)
+    reg_eval.add_argument("--min-free-vram-mb", type=int, default=512)
+    reg_eval.add_argument("--notes", default="", help="extra read-only schema/contract notes for debaters")
     check = commands.choices["validate"]
     check.add_argument("path", nargs="?")
     check.add_argument("--kind", choices=KINDS, default="generic")
@@ -1817,6 +2200,7 @@ def main():
                     "evidence": record_evidence,
                     "register-evidence-pack": register_evidence_pack,
                     "register-static-skills": register_static_skills,
+                    "register-eval": register_eval,
                     "verify-citations": verify_citations}
         if (args.command in {"prepare", "verify-citations"} or (args.command == "status" and not args.audit)
                 or (args.command == "validate" and not args.record)):

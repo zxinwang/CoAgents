@@ -1040,7 +1040,12 @@ def doctor(workspace, candidates, skills):
         escaped = cmd.replace("|", r"\|")
         return f"`{escaped}`"
 
-    print(f"**当前 Python 解释器**：`{sys.executable}`（Python {sys.version.split()[0]}）\n")
+    print(f"**当前 Python 解释器**：`{sys.executable}`（Python {sys.version.split()[0]}）")
+    try:
+        from exp_runner import format_hardware_summary
+        print(f"**本机算力快照**：{format_hardware_summary()}\n")
+    except (ImportError, OSError, ValueError):
+        print(f"**本机算力快照**：CPU {os.cpu_count() or 1} 核（GPU/内存详细探测暂不可用）\n")
     print("| 组件 | 安装 | 登录 / 连通 | 一行安装 / 登录 / 修复命令 |")
     print("|---|---|---|---|")
     for name in names:

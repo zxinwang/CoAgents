@@ -5,6 +5,7 @@
 **发一句话，拉起多个不同模型双盲互撕，直接交付带高清图表与红字批驳实录的深度研报**
 
 <p>
+  <img src="https://img.shields.io/badge/Release-v1.0.0-0F4C5C.svg" alt="v1.0.0">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0F4C5C.svg" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/Python-3.9%2B-335C67.svg" alt="Python 3.9+">
   <img src="https://img.shields.io/badge/Agent%20Skill-Codex%20%7C%20Antigravity%20%7C%20Claude%20Code-E09F3E.svg" alt="Agent Skill">
@@ -19,8 +20,8 @@
 
 ---
 
-普通多 Agent 讨论往往有个毛病：**互相吹捧、全盘接受，最后把方案缝合成一堆“既要又要”的正确废话**。  
-**CoAgents** 是一个开箱即用的 Agent Skill：你只需要像平时一样提一个棘手的技术选型或调研问题，它就会自动拉起本机多个**不同模型家族**在独立上下文里**双盲交叉挑刺、强制成本守恒修订**，最后联网查证一手文献，直接交给你一份 **Markdown + 单文件离线 HTML + 排版级 Word（`.docx`）** 深度研报。
+普通多 Agent 讨论往往有个毛病：**互相吹捧、全盘接受，最后把方案缝合成一堆“既要又要”的正确废话，甚至一行代码都没真跑过**。  
+**CoAgents v1.0.0** 是一个开箱即用的 Agent Skill：你只需要像平时一样提一个棘手的技术选型或调研问题，它就会自动拉起本机多个**不同模型家族**在独立上下文里写提案——开启**「闭环实测」**后更能直接**写代码 → 动态排队实跑（CPU/RAM/GPU）→ 匿名代码 diff + 原始日志双盲互审 → 修代码重跑与成本守恒终裁**，直接交给你一份 **Markdown + 单文件离线 HTML + 排版级 Word（`.docx`）** 深度研报。
 
 ### 成品长什么样？（真实产出直截）
 
@@ -74,9 +75,12 @@ CoAgents 会静默探测你本机已装好的外部 CLI（`codex` / `codebuddy` 
 回复「开跑」立即启动；或直接用自然语言告诉我换模型 / 改轮数 / 补充约束。
 ```
 
-> **V0.6.0 新增核心能力（默认「自主联网」，0 扫盘隔离、防卡死、防伪造查证）：**
-> - **辩手自主联网与安全 Skill / 离线验算（`--evidence-mode autonomous`）**：打破“只能靠裁判预制资料”的局限！阶段 1（初稿）与阶段 3（修订）支持各席位独立探索不同证据方向；阶段 2（双盲评审）默认关闭对外联网，防止对手匿名稿泄露。按各 CLI 实测安全边界自动分流：`codex`（`--search` + 禁用 `shell_tool`/`unified_exec`/`view_image`）与 `codebuddy`（`--tools=WebSearch,WebFetch` + 禁用本地读盘/Shell）走**受限原生联网**；`agy` 等无法剥离读盘工具的 CLI 自动走**「辩手自主点菜，CoAgents 统一代跑」**（带 SSRF 内网防火墙 + 断网 Python AST 验算沙箱 + 只读 Skill 蒸馏），物理 0 扫盘。
-> - **全链路防僵尸进程与可核查徽章**：Windows 超时自动 `taskkill /T /F` 强杀子进程树，单次工具失败自动降级纯文本续跑；检索与验算结果硬长度裁剪后注入并强制标注 `[自主检索:S01]` / `[工具验算:T01]`，阶段 5 由 `workspace.py verify-citations` 逐条对照私有回执揪出伪造查证。同时 100% 兼容 `裁判预制`（v0.5 共享证据包 `[预制凭证:PE0X]`）与 `纯闭卷` 模式。
+> **v1.0.0 核心升级（动态资源排队实测 + 匿名代码/日志互审 + 成本守恒终裁）：**
+> - **纯标准库动态调度器与看门狗（`scripts/exp_runner.py`）**：开启 `实证模式: 闭环实测`（`--empirical-mode empirical`）后，阶段 1 前经 `workspace.py register-eval` 冻结只读 `shared_eval/`（数据、可选 `repo_dir`、锁定 `eval.py` 与划分 SHA-256）。各模型提交独立脚本或统一补丁 + `exp_manifest.json`，单条命令 `exp_runner.py run-queue` 自动完成**多卡独占 `CUDA_VISIBLE_DEVICES` 绑卡、单卡预热冷却期后混跑、显存/内存不足自动排队、无 GPU 优雅降级纯 CPU**，并通过**活跃度看门狗**区分心跳慢任务（不误杀）与静默假死脚本（强杀整棵进程树，0 僵尸），支持 `--resume` 断点接续与 ≤25 行极简摘要。
+> - **双层防作弊沙箱与代码/日志双盲互审**：静态扫描 + Python 运行时 `sys.addaudithook` 硬拦截 `.coagents` / `identity_map.json` / 金丝雀读写、`../` 越界、递归调用 `CoAgents` 及锁定评测篡改。阶段 2 由 `anonymize.py exp-bundle` 自动剥离路径、用户名、分支名与模型名，将**匿名提案 + 匿名代码 + 不可篡改原始回执与实际资源消耗**打包送审，专查数据泄露、偷换划分、弱基线、硬编码假指标、静默异常与**性能—算力投入产出比**（严打多花数倍时间却无实质增益的堆料方案）。
+> - **真名直呼 + 实证彩色徽章 + 治理附录**：正文彻底禁用“某席 / Proposal A/B/C”等抽象代称，开篇速览表直列实测关键指标与算力消耗；HTML 与 Word 为 `[实证日志:R0X]`、`[代码核验:K0X]`、`[实验失败:F0X]` 渲染彩色徽章（0 反引号残留），文末自动汇总墙钟时间、峰值内存/显存、`GPU-hours` 与回执哈希。
+> - **v1.0.0 真实冒烟切片**：在 420 训练 / 180 盲测不平衡表格任务上，3 席异构模型（`codex: gpt-6-luna`、`codebuddy: deepseek-v4.1-flash`、`codebuddy: hy4std`）完整跑通 1 轮闭环——双盲代码审计当场抓出“宣称缺失独立分支实为中位数填补”的代码-声明矛盾与确定性伪重复，揭穿 **6.4 倍耗时（`10.34s` vs `1.61s`）仅换 `+0.0012` F1** 的边际坍塌，并诚实记录 `[实验失败:F01]`/`[实验失败:F02]`。脱敏演示报告附件见 [v1.0.0 Release 页面](https://github.com/zxinwang/CoAgents/releases/tag/v1.0.0)。
+> - *100% 向下兼容 V0.6.0 `自主联网`（`--evidence-mode autonomous`）、`裁判预制`（`[预制凭证:PE0X]`）与 `纯闭卷` 模式。*
 
 > 没装外部 CLI 也没关系：检测到外部 CLI 不足时，确认单下方会自动追加 2 行提示——你可以直接回复「开跑」先用宿主模式体验，或跑一行 `python scripts/probe_env.py --doctor` 查看各家 CLI 的一键安装与登录命令。
 
@@ -221,11 +225,13 @@ CoAgents/
 │   ├── preview-critique.png
 │   └── preview-charts.png
 ├── scripts/
-│   ├── probe_env.py                       # 环境探测、--doctor 体检、--preset 组阵与 L2 适配器
-│   ├── workspace.py                       # 辩论状态机、原子落盘、L2/L3 调度与格式/证据校验
-│   ├── anonymize.py                       # 私有身份映射、盲审发布、防自曝扫描与阶段 5 还原
+│   ├── probe_env.py                       # 环境探测、--doctor（含 CPU/RAM/GPU 快照）与 L2 适配器
+│   ├── workspace.py                       # 状态机、register-eval、原子落盘与 L2/L3 调度校验
+│   ├── exp_runner.py                      # 动态 CPU/RAM/GPU 调度器、活跃度看门狗与安全拦截
+│   ├── research_proxy.py                  # 受控联网检索/抓取与 AST 沙箱离线 Python 验算代理
+│   ├── anonymize.py                       # 私有映射、匿名代码/日志打包（exp-bundle）与防泄露扫描
 │   ├── render_charts.py                   # 300 DPI 配图与自动档案交锋矩阵引擎
-│   └── export_report.py                   # 单文件离线 HTML 与专业 Word (.docx) 导出引擎
+│   └── export_report.py                   # 单文件离线 HTML 与 Word (.docx) 导出（含实证彩色徽章）
 ├── templates/                             # 辩手隔离模板与裁判终裁模板
 ├── references/                            # 通道适配契约（adapters.md）与评分规则（rubric.md）
 └── examples/                              # 4 个完整脱敏跨领域案例（MD + HTML + DOCX + 配图）

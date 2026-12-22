@@ -1,6 +1,9 @@
 """Prepare Judge-mediated blind artifacts and restore identities at stage 5."""
 import argparse
+import getpass
 import hashlib
+import json
+import os
 import random
 import re
 import sys
@@ -153,10 +156,156 @@ def transform(root, state, args, mapping):
     emit({"published": True, "alias": alias, "path": output.relative_to(root).as_posix()})
 
 
+def sanitize_empirical_text(text, mapping=None, *, root=None, extra_terms=None):
+    """Strip host paths, usernames, git branch/author headers, routes, and model/seat names."""
+    out = str(text or "")
+    # Strip Windows drive paths & UNC paths (keep bare filename hints where safe)
+    out = re.sub(r"[A-Za-z]:\\(?:[^\s\"'`<>|()\[\]{},;]+)", "<ANON_PATH>", out)
+    out = re.sub(r"[A-Za-z]:/(?:[^\s\"'`<>|()\[\]{},;]+)", "<ANON_PATH>", out)
+    # Strip POSIX home / tmp sandbox paths
+    out = re.sub(r"/(?:Users|home)/[^\s\"'`<>|()\[\]{},;]+", "<ANON_PATH>", out)
+    out = re.sub(r"/tmp/coagents-exp-[A-Za-z0-9_-]+(?:/[^\s\"'`<>|()\[\]{},;]*)?", "<SANDBOX>", out)
+    out = re.sub(r"coagents-exp-[A-Za-z0-9_-]+", "<SANDBOX>", out)
+    # Strip internal route IDs and debate dir slug
+    out = re.sub(r"\bjob_[0-9a-f]{8,}\b", "<ANON_JOB>", out, flags=re.I)
+    out = re.sub(r"round_\d{2}/(?:exp_submissions|exp_runs|raw_reports|l2_[a-z_]+)/[^\s\"'`<>|()\[\]{},;]+", "<ANON_ARTIFACT>", out)
+    if root is not None:
+        out = out.replace(str(root), "<DEBATE_ROOT>")
+        out = out.replace(root.name, "<DEBATE_SLUG>")
+    # Strip git branch / author metadata lines
+    out = re.sub(r"(?im)^((?:author|committer|signed-off-by)\s*:\s*).*$", r"\1<ANON_USER>", out)
+    out = re.sub(r"(?im)^(on branch\s+)\S+", r"\1<ANON_BRANCH>", out)
+    out = re.sub(r"(?i)(--branch[= ]|refs/heads/)[A-Za-z0-9._/-]+", r"\1<ANON_BRANCH>", out)
+    # Strip OS username tokens
+    usernames = {getpass.getuser(), os.getenv("USERNAME") or "", os.getenv("USER") or ""}
+    for uname in sorted((u for u in usernames if len(u) >= 3), key=len, reverse=True):
+        out = re.sub(r"(?<![A-Za-z0-9_])" + re.escape(uname) + r"(?![A-Za-z0-9_])", "<USER>", out, flags=re.I)
+    # Strip private identities / participant IDs / role labels from identity_map
+    terms = set(extra_terms or ())
+    if mapping:
+        for participant, details in (mapping.get("participants") or {}).items():
+            terms.add(participant)
+            if details.get("identity"):
+                terms.add(details["identity"])
+            terms.update(details.get("role_labels") or [])
+    for term in sorted((t for t in terms if t and len(t) >= 2), key=len, reverse=True):
+        if re.fullmatch(r"(?:proposal_[a-z]+|review_\d+)", term, re.I):
+            continue
+        pat = re.escape(term)
+        if term[0].isascii() and term[0].isalnum():
+            pat = r"(?<![A-Za-z0-9_])" + pat
+        if term[-1].isascii() and term[-1].isalnum():
+            pat += r"(?![A-Za-z0-9_])"
+        out = re.sub(pat, "<ANON_MODEL>", out, flags=re.I)
+    return out
+
+
+def build_exp_blind_bundle(root, state, author_participant, *, round_num, stage2_round=None, mapping=None):
+    """Package anonymized code/diff + immutable raw receipt & resource usage for Stage 2 blind review."""
+    map_path = inside(root, "private/identity_map.json")
+    if mapping is None:
+        if not map_path.is_file():
+            return ""
+        mapping = read_json(map_path)
+    alias = alias_for(mapping, "proposals", author_participant)
+    recs = [
+        r for r in (state.get("exp_receipts") or {}).values()
+        if r.get("participant") == author_participant
+        and r.get("round") == round_num
+        and r.get("receipt_id", "").startswith(("R", "F"))
+    ]
+    if not recs:
+        return ""
+    recs.sort(key=lambda r: r.get("finished_at", ""))
+    rec = recs[-1]
+    src_rec = rec
+    if rec.get("status") == "reused" and rec.get("reused_from"):
+        src_rec = (state.get("exp_receipts") or {}).get(rec["reused_from"], rec)
+
+    # Locate submitted code/patch
+    code_text = ""
+    code_mode = src_rec.get("mode", "script")
+    job_key = src_rec.get("job_key", "")
+    sub_dir = root / f"round_{src_rec.get('round', round_num):02d}/exp_submissions/{job_key}"
+    if sub_dir.is_dir():
+        for cand in sorted(sub_dir.iterdir()):
+            if cand.is_file() and cand.name != "exp_manifest.json":
+                code_text = cand.read_text(encoding="utf-8-sig", errors="replace")
+                break
+    # Collect CLI/model names from state config so none leak in code/logs
+    extra_terms = []
+    for seat, bind in (state.get("config", {}).get("l2") or {}).items():
+        extra_terms.extend([bind.get("cli", ""), bind.get("model", "")])
+    for disp in (state.get("config", {}).get("display") or {}).values():
+        extra_terms.append(disp)
+
+    blind_receipt = {
+        "proposal": alias,
+        "receipt_id": rec.get("receipt_id"),
+        "status": rec.get("status"),
+        "reused_from": rec.get("reused_from"),
+        "mode": code_mode,
+        "exit_code": rec.get("exit_code"),
+        "eval_status": rec.get("eval_status"),
+        "eval_metrics": rec.get("eval_metrics") or {},
+        "locked_hash_ok": bool(rec.get("locked_hash_ok")),
+        "wall_clock_s": rec.get("wall_clock_s"),
+        "peak_ram_mb": rec.get("peak_ram_mb"),
+        "peak_vram_mb": rec.get("peak_vram_mb"),
+        "gpu_count": len(rec.get("assigned_gpus") or []),
+        "gpu_degraded_to_cpu": bool(rec.get("gpu_degraded_to_cpu")),
+        "gpu_hours": rec.get("gpu_hours"),
+        "code_sha256": src_rec.get("code_sha256", ""),
+        "receipt_sha256": rec.get("receipt_sha256", ""),
+        "error_summary": sanitize_empirical_text(rec.get("error_summary", ""), mapping, root=root, extra_terms=extra_terms),
+    }
+
+    stdout_excerpt = ""
+    if src_rec.get("stdout_log"):
+        p = root / src_rec["stdout_log"]
+        if p.is_file():
+            raw = p.read_text(encoding="utf-8-sig", errors="replace")
+            stdout_excerpt = sanitize_empirical_text(raw[-2000:], mapping, root=root, extra_terms=extra_terms)
+    stderr_excerpt = ""
+    if src_rec.get("stderr_log") and rec.get("status") not in {"completed", "reused"}:
+        p = root / src_rec["stderr_log"]
+        if p.is_file():
+            raw = p.read_text(encoding="utf-8-sig", errors="replace")
+            stderr_excerpt = sanitize_empirical_text(raw[-1500:], mapping, root=root, extra_terms=extra_terms)
+
+    clean_code = sanitize_empirical_text(code_text, mapping, root=root, extra_terms=extra_terms)
+    fence = "diff" if code_mode == "patch" else "python"
+    lines = [
+        f"### 匿名实证审计包（{alias} · 回执 `{blind_receipt['receipt_id']}`）",
+        f"- **运行状态**：`{blind_receipt['status']}` ｜ 退出码：`{blind_receipt['exit_code']}` ｜ 锁定评测哈希：`{'通过' if blind_receipt['locked_hash_ok'] else '异常'}`",
+        f"- **资源消耗**：墙钟 `{blind_receipt['wall_clock_s']}s` ｜ 峰值内存 `{blind_receipt['peak_ram_mb']} MB` ｜ 峰值显存 `{blind_receipt['peak_vram_mb']} MB` ｜ GPU 数 `{blind_receipt['gpu_count']}` ｜ `GPU-hours` `{blind_receipt['gpu_hours']}`",
+        f"- **不可篡改官方指标**：`{json.dumps(blind_receipt['eval_metrics'], ensure_ascii=False)}`",
+        f"- **SHA-256 哈希**：代码 `{str(blind_receipt['code_sha256'])[:16]}` ｜ 回执 `{str(blind_receipt['receipt_sha256'])[:16]}`",
+    ]
+    if blind_receipt["error_summary"]:
+        lines.append(f"- **错误/终止摘要**：{blind_receipt['error_summary']}")
+    if clean_code.strip():
+        lines.append(f"\n#### 匿名提交代码（{'统一补丁' if code_mode == 'patch' else '独立脚本'}）\n```{fence}\n{clean_code.strip()[:18000]}\n```")
+    if stdout_excerpt.strip():
+        lines.append(f"\n#### 原始标准输出摘要（已脱敏）\n```text\n{stdout_excerpt.strip()}\n```")
+    if stderr_excerpt.strip():
+        lines.append(f"\n#### 原始标准错误摘要（已脱敏）\n```text\n{stderr_excerpt.strip()}\n```")
+    bundle_md = "\n".join(lines).strip() + "\n"
+    leaks = find_leaks(bundle_md, mapping)
+    require(not leaks, f"anonymous exp bundle contains identity leak: {leaks}")
+
+    out_round = stage2_round if stage2_round is not None else max(1, round_num + 1)
+    out_dir = inside(root, f"round_{out_round:02d}/exp_blind/{alias}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    publish(out_dir / "bundle.md", bundle_md.encode("utf-8"), replace=True)
+    publish_json(out_dir / "receipt_blind.json", blind_receipt, replace=True)
+    return bundle_md
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("init-map", "proposal", "review", "restore"):
+    for name in ("init-map", "proposal", "review", "restore", "exp-bundle"):
         commands.add_parser(name).add_argument("debate")
     commands.choices["init-map"].add_argument("--identity", action="append", default=[])
     commands.choices["init-map"].add_argument("--role-label", action="append", default=[])
@@ -165,6 +314,9 @@ def main():
         commands.choices[name].add_argument("source")
         commands.choices[name].add_argument("--sanitized-source")
     commands.choices["review"].add_argument("--target", required=True)
+    commands.choices["exp-bundle"].add_argument("participant")
+    commands.choices["exp-bundle"].add_argument("--round", type=int, default=0, dest="exp_round")
+    commands.choices["exp-bundle"].add_argument("--stage2-round", type=int, default=None)
     args = parser.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -181,6 +333,13 @@ def main():
                         "restore is only available before closing stage 5")
                 emit({**mapping, "reviews": state["review_assignments"]})
                 return 0
+            if args.command == "exp-bundle":
+                md = build_exp_blind_bundle(
+                    root, state, args.participant,
+                    round_num=args.exp_round, stage2_round=args.stage2_round, mapping=mapping,
+                )
+                emit({"published": bool(md), "participant": args.participant, "chars": len(md)})
+                return 0 if md else 2
             return transform(root, state, args, mapping)
     except (OSError, ValueError) as error:
         print(f"ERROR: {error}", file=sys.stderr)

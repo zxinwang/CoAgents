@@ -316,7 +316,7 @@ def archive(root, state):
         extra_ev.append(f"{auto_tasks} 席次自主取证/验算记录")
     extra_str = ("、" + "、".join(extra_ev)) if extra_ev else ""
     evidence = (f"取证模式：{ev_mode_zh}；本场登记 {len(state.get('evidence', {}))} 条核实凭证{extra_str}。"
-                " [已核实] 为裁判核实凭证，[自主检索] / [工具验算] 为辩手自主检索与离线验算，[预制凭证] 为共享只读证据，[未复核] / [待实证] 尚待实测，[设定值] 为拟定参数或门槛。")
+                " [已核实] 为裁判核实凭证，[自主检索] / [工具验算] 为参辩模型自主检索与离线验算，[预制凭证] 为共享只读证据，[未复核] / [待实证] 尚待实测，[设定值] 为拟定参数或门槛。")
     models_summary = " · ".join(row[3] for row in roster)
     return {
         "root": root,
@@ -368,7 +368,7 @@ def extract_cover_meta(text):
     joined = "\n".join(q_lines)
     if CALLOUT_TAG.match(q_lines[0].strip() if q_lines else ""):
         return None, []
-    if not any(k in joined for k in ("报告副标题", "研究周期", "研究窗口", "参辩席位", "底层档案", "阅读说明")):
+    if not any(k in joined for k in ("报告副标题", "研究周期", "研究窗口", "参辩席位", "参辩模型", "底层档案", "阅读说明")):
         return None, []
     subtitle = None
     extras = []
@@ -903,7 +903,7 @@ def render_html(data):
 
     meta_items = [
         f'<div class="meta-item"><strong>成文日期与模式：</strong>{escape(data["date"])} · {escape(data["mode"])}</div>',
-        f'<div class="meta-item"><strong>参辩席位：</strong>{escape(data["models_summary"])}</div>',
+        f'<div class="meta-item"><strong>参辩模型：</strong>{escape(data["models_summary"])}</div>',
         f'<div class="meta-item"><strong>交锋统计：</strong>{escape(data["summary"])}</div>',
         f'<div class="meta-item"><strong>证据底座：</strong>{html_inline(data["evidence"], "", anchors)}</div>',
     ]
@@ -1498,7 +1498,7 @@ def render_docx(data):
         col_obj.width = Mm(85)
     meta_cells = [
         (0, 0, "成文日期与模式：", f"{data['date']} · {data['mode']}"),
-        (0, 1, "参辩席位：", data["models_summary"]),
+        (0, 1, "参辩模型：", data["models_summary"]),
         (1, 0, "交锋统计：", data["summary"]),
         (1, 1, "证据底座：", data["evidence"]),
     ]
@@ -1603,9 +1603,13 @@ def export(root, state, *, force=False):
     try:
         results["docx_status"] = save_output(word_path, lambda: render_docx(data), force=force)
         results["docx"] = str(word_path)
-    except (ImportError, OSError):
+    except ImportError:
         results["docx_status"] = "dependency_missing"
         results["notice"] = "Word 导出需要 python-docx（已优雅降级仅导出 HTML）。安装后可重跑：python -m pip install python-docx"
+    except OSError as exc:
+        results["docx_status"] = "write_error"
+        results["docx"] = str(word_path)
+        results["notice"] = f"Word 文件写入失败（可能正被占用）：{exc}"
     return results
 
 

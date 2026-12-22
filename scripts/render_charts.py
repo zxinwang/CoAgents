@@ -206,6 +206,52 @@ def check_text_overlaps(fig):
     return warnings[:8]
 
 
+def clean_model_name(raw_name, cli=None):
+    """Strip redundant CLI prefixes (e.g. codebuddy/codex/agy) for clean chart labels."""
+    text = re.sub(r"\s+", " ", str(raw_name or "")).strip()
+    if not text:
+        return ""
+    if cli:
+        prefix_re = re.compile(r"^" + re.escape(str(cli).strip()) + r"[\s:/_-]+", re.I)
+        text = prefix_re.sub("", text).strip()
+    text = re.sub(r"^(?:codebuddy|codex|agy|claude|gemini-cli|opencode)[\s:/_-]+", "", text, flags=re.I).strip()
+    return text or str(raw_name).strip()
+
+
+def visual_width(text):
+    """Estimate visual width of a mixed CJK/ASCII string in ASCII-half-width units."""
+    return sum(1.8 if ord(ch) > 127 else 1.0 for ch in str(text or ""))
+
+
+def wrap_model_label(text, max_width=15, max_lines=2):
+    """Wrap model identifiers on natural token boundaries (-, _, /, space), never mid-word."""
+    text = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not text:
+        return ""
+    if visual_width(text) <= max_width or max_lines <= 1:
+        return text
+    # Split preserving delimiters attached to the preceding chunk so hyphens stay at line end.
+    tokens = [tok for tok in re.findall(r"[^\s\-_/]+[\s\-_/]*", text) if tok]
+    if len(tokens) <= 1:
+        return text
+    lines, cur = [], ""
+    for tok in tokens:
+        cand = cur + tok
+        if cur and visual_width(cand.rstrip()) > max_width:
+            lines.append(cur.rstrip())
+            cur = tok
+            if len(lines) == max_lines - 1:
+                continue
+        else:
+            cur = cand
+    if cur:
+        lines.append(cur.rstrip())
+    # If more than max_lines, balance the overflow onto the last allowed line or wrap cleanly.
+    if len(lines) > max_lines:
+        lines = lines[:max_lines - 1] + ["".join(lines[max_lines - 1:])]
+    return "\n".join(ln for ln in lines if ln)
+
+
 def extract_critique_snippet(section_text, cid):
     """Extract a concise readable one-liner from a blind review section."""
     anchor = re.search(r"(?:\*\*|__)?锚点(?:\*\*|__)?[：:]\s*([^\n]+)", section_text)
@@ -225,16 +271,29 @@ def collect_debate_stats(root, state):
     seats = sorted(config["participants"], key=lambda s: (proposals_by_seat.get(s, "\uffff"), s))
 
     seat_meta = {}
+    cleaned_names = {}
     for seat in seats:
         alias = proposals_by_seat.get(seat, seat)
         binding = config.get("l2", {}).get(seat)
+        cli = binding["cli"] if binding else config.get("channels", {}).get(seat, "")
         model = binding["model"] if binding else config.get("model_sources", {}).get(seat, "宿主默认模型")
         ident = identity["participants"].get(seat, {}).get("identity") or model
-        short_name = ident
+        cleaned_names[seat] = clean_model_name(model or ident, cli=cli)
+    name_counts = Counter(cleaned_names.values())
+    for seat in seats:
+        alias = proposals_by_seat.get(seat, seat)
+        binding = config.get("l2", {}).get(seat)
+        cli = binding["cli"] if binding else config.get("channels", {}).get(seat, "")
+        model = binding["model"] if binding else config.get("model_sources", {}).get(seat, "宿主默认模型")
+        short_name = cleaned_names[seat]
+        if name_counts[short_name] > 1:
+            suffix = cli or alias.replace("_", " ")
+            short_name = f"{short_name} ({suffix})"
         seat_meta[seat] = {
             "seat": seat,
             "alias": alias,
             "alias_label": alias.replace("_", " "),
+            "cli": cli,
             "model": model,
             "name": short_name,
         }
@@ -336,6 +395,12 @@ def render_debate_matrix(plt, root, state, out_path, cfg=None):
         alias = meta[seat]["alias"]
         return name_overrides.get(alias) or name_overrides.get(seat) or meta[seat]["name"]
 
+    def fit_font_size(wrapped_text, max_chars_ref, base_size, min_size=6.8):
+        longest = max((visual_width(ln) for ln in str(wrapped_text).splitlines()), default=1.0)
+        if longest <= max_chars_ref:
+            return base_size
+        return max(min_size, round(base_size * (max_chars_ref / longest), 1))
+
     sev = stats["severity_total"]
     st = stats["stance_total"]
     title = cfg.get("title") or f"多模型末轮双盲交锋矩阵与 {stats['total_critiques']} 条批评立场统计（真实档案统计）"
@@ -351,36 +416,40 @@ def render_debate_matrix(plt, root, state, out_path, cfg=None):
     fig.text(0.03, 0.945, title, fontsize=15.5, fontweight="bold", color=PALETTE["teal_dark"])
     fig.text(0.03, 0.908, subtitle, fontsize=9.8, color=PALETTE["muted"])
 
-    # Left panel: N x N cross-review matrix (with slight xlim/ylim padding so rounded borders never clip)
-    ax_l = fig.add_axes([0.022, 0.05, 0.498, 0.81])
+    # Left panel: N x N cross-review matrix (right edge at 0.500 to leave generous gap before right panel)
+    ax_l_left, ax_l_width = 0.022, 0.478
+    ax_l_right = ax_l_left + ax_l_width
+    ax_l = fig.add_axes([ax_l_left, 0.05, ax_l_width, 0.81])
     ax_l.set_xlim(-0.018, 1.02)
     ax_l.set_ylim(-0.02, 1.02)
     ax_l.axis("off")
     ax_l.text(0.0, 0.985, "左图｜互评攻击流向与命中焦点（行：评审方 → 列：被评方案）",
               fontsize=11, fontweight="bold", color=PALETTE["teal"])
 
-    row_label_w = 0.19
-    gap = 0.018
+    row_label_w = 0.21
+    gap = 0.016
     col_w = (1.0 - row_label_w - gap * n) / max(1, n)
-    header_h = 0.10
+    header_h = 0.115
     top_y = 0.93
-    grid_h = 0.80
+    grid_h = 0.785
     row_h = (grid_h - gap * (n - 1)) / max(1, n)
 
     # Column headers
     for c_idx, author in enumerate(seats):
         x0 = row_label_w + gap + c_idx * (col_w + gap)
         y0 = top_y - header_h
-        box = FancyBboxPatch((x0, y0), col_w, header_h - 0.012,
+        box_h = header_h - 0.012
+        box = FancyBboxPatch((x0, y0), col_w, box_h,
                              boxstyle="round,pad=0.008,rounding_size=0.015",
                              facecolor=PALETTE["teal_light"], edgecolor=PALETTE["teal"], linewidth=1.2)
         ax_l.add_patch(box)
-        ax_l.text(x0 + col_w / 2, y0 + (header_h - 0.012) * 0.64,
-                  f"被评：{seat_label(author)}", ha="center", va="center",
-                  fontsize=8.8, fontweight="bold", color=PALETTE["teal_dark"])
-        ax_l.text(x0 + col_w / 2, y0 + (header_h - 0.012) * 0.26,
-                  f"({meta[author]['alias_label']})", ha="center", va="center",
-                  fontsize=8.0, color=PALETTE["haze"])
+        col_wrapped = wrap_model_label(seat_label(author), max_width=15, max_lines=2)
+        col_fs = fit_font_size(col_wrapped, max_chars_ref=16, base_size=8.7, min_size=7.0)
+        ax_l.text(x0 + col_w / 2, y0 + box_h * 0.78, "被评方案",
+                  ha="center", va="center", fontsize=7.6, color=PALETTE["haze"])
+        ax_l.text(x0 + col_w / 2, y0 + box_h * 0.36, col_wrapped,
+                  ha="center", va="center", fontsize=col_fs, fontweight="bold",
+                  color=PALETTE["teal_dark"], linespacing=1.18)
 
     # Rows
     for r_idx, reviewer in enumerate(seats):
@@ -390,12 +459,13 @@ def render_debate_matrix(plt, root, state, out_path, cfg=None):
                               boxstyle="round,pad=0.006,rounding_size=0.015",
                               facecolor=PALETTE["slate_light"], edgecolor=PALETTE["border"], linewidth=0.9)
         ax_l.add_patch(rbox)
-        ax_l.text(row_label_w / 2, y0 + row_h * 0.66, "评审方", ha="center", va="center",
-                  fontsize=8.2, color=PALETTE["muted"])
-        ax_l.text(row_label_w / 2, y0 + row_h * 0.46, wrap_cjk(seat_label(reviewer), 11, 2),
-                  ha="center", va="center", fontsize=8.8, fontweight="bold", color=PALETTE["ink"])
-        ax_l.text(row_label_w / 2, y0 + row_h * 0.22, f"({meta[reviewer]['alias_label']})",
-                  ha="center", va="center", fontsize=7.6, color=PALETTE["muted"])
+        row_wrapped = wrap_model_label(seat_label(reviewer), max_width=14, max_lines=2)
+        row_fs = fit_font_size(row_wrapped, max_chars_ref=14, base_size=8.7, min_size=7.0)
+        ax_l.text(row_label_w / 2, y0 + row_h * 0.68, "评审方", ha="center", va="center",
+                  fontsize=8.0, color=PALETTE["muted"])
+        ax_l.text(row_label_w / 2, y0 + row_h * 0.42, row_wrapped,
+                  ha="center", va="center", fontsize=row_fs, fontweight="bold",
+                  color=PALETTE["ink"], linespacing=1.22)
 
         for c_idx, author in enumerate(seats):
             x0 = row_label_w + gap + c_idx * (col_w + gap)
@@ -460,11 +530,11 @@ def render_debate_matrix(plt, root, state, out_path, cfg=None):
                           fontweight="bold" if is_fatal else "normal", linespacing=1.45)
 
     # Right panel top: 4 KPI cards
-    ax_kpi = fig.add_axes([0.542, 0.70, 0.438, 0.16])
+    ax_kpi = fig.add_axes([0.526, 0.70, 0.452, 0.16])
     ax_kpi.set_xlim(-0.02, 1.02)
     ax_kpi.set_ylim(-0.02, 1.04)
     ax_kpi.axis("off")
-    ax_kpi.text(0.0, 0.93, f"右图｜{stats['total_critiques']} 条盲审批评处置结果与各席防守画像",
+    ax_kpi.text(0.0, 0.93, f"右图｜{stats['total_critiques']} 条盲审批评处置结果与各模型防守画像",
                 fontsize=11, fontweight="bold", color=PALETTE["teal"])
     card_gap = 0.025
     card_w = (1.0 - 3 * card_gap) / 4.0
@@ -479,8 +549,20 @@ def render_debate_matrix(plt, root, state, out_path, cfg=None):
         ax_kpi.text(cx + card_w / 2, 0.22, STANCE_LABELS[stance],
                     ha="center", va="center", fontsize=8.5, color=PALETTE["ink"])
 
-    # Right panel bottom: horizontal stacked bars per seat
-    ax_r = fig.add_axes([0.625, 0.145, 0.345, 0.50])
+    # Right panel bottom: horizontal stacked bars per model with dynamic left margin
+    ytick_labels = [
+        f"{wrap_model_label(seat_label(s), max_width=16, max_lines=2)}\n(收 {stats['received_by_seat'][s]} 条)"
+        for s in seats
+    ]
+    max_line_w = max(
+        (visual_width(ln) for lbl in ytick_labels for ln in lbl.splitlines()),
+        default=10.0,
+    )
+    # Reserve figure width proportional to longest rendered Y-tick line plus generous clearance past ax_l_right.
+    est_label_frac = max(0.095, min(0.165, max_line_w * 0.0058 + 0.026))
+    r_left = max(0.620, ax_l_right + 0.024 + est_label_frac)
+    r_left = min(r_left, 0.685)
+    ax_r = fig.add_axes([r_left, 0.145, 0.974 - r_left, 0.50])
     ax_r.set_facecolor(PALETTE["bg"])
     y_positions = list(range(n - 1, -1, -1))
     max_total = max((sum(stats["stance_by_seat"][s].values()) for s in seats), default=1)
@@ -507,8 +589,8 @@ def render_debate_matrix(plt, root, state, out_path, cfg=None):
                   fontsize=7.9, color=PALETTE["muted"])
 
     ax_r.set_yticks(y_positions)
-    ax_r.set_yticklabels([f"{seat_label(s)}\n(收 {stats['received_by_seat'][s]} 条)" for s in seats],
-                         fontsize=9.2, fontweight="bold", color=PALETTE["ink"])
+    ax_r.set_yticklabels(ytick_labels, fontsize=8.8, fontweight="bold", color=PALETTE["ink"],
+                         linespacing=1.22)
     ax_r.set_xlim(0, max_total * 1.06)
     ax_r.set_ylim(-0.62, n - 0.42)
     ax_r.set_xlabel("收到批评与回应条数", fontsize=9.5, fontweight="bold", color=PALETTE["ink"])
@@ -516,6 +598,20 @@ def render_debate_matrix(plt, root, state, out_path, cfg=None):
     ax_r.set_axisbelow(True)
     for spine in ("top", "right"):
         ax_r.spines[spine].set_visible(False)
+
+    # Measure actual rendered Y-tick label extent and nudge ax_r right if needed so it never touches ax_l.
+    try:
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+        fig_w_px = fig.bbox.width
+        min_x0 = min(t.get_window_extent(renderer=renderer).x0 for t in ax_r.get_yticklabels()) / fig_w_px
+        safe_x0 = ax_l_right + 0.022
+        if min_x0 < safe_x0:
+            shift = min(safe_x0 - min_x0, 0.72 - r_left)
+            if shift > 0:
+                ax_r.set_position([r_left + shift, 0.145, max(0.24, 0.974 - (r_left + shift)), 0.50])
+    except Exception:
+        pass
 
     # Legend below right chart
     handles = [
